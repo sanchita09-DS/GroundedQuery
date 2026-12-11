@@ -1,0 +1,23 @@
+[project]
+name = "groundedquery-mlops"
+version = "1.0.0"
+description = "Medallion lakehouse, mandi price forecasting MLOps, and grounded Text-to-SQL agent"
+requires-python = ">=3.11,<3.12"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+pythonpath = ["."]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+exclude = ["dbt_project/target", ".venv", "venv"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["E501"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"

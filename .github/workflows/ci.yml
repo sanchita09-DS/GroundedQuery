@@ -1,0 +1,70 @@
+name: CI
+
+on: [push, pull_request]
+
+jobs:
+  lint-and-unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -r requirements.txt
+      - run: ruff check .
+      - run: pytest -q tests
+
+  data-and-model:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: gq
+          POSTGRES_PASSWORD: gqpass
+          POSTGRES_DB: grounded
+        ports:
+          - "5432:5432"
+        options: >-
+          --health-cmd "pg_isready -U gq"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      POSTGRES_HOST: localhost
+      POSTGRES_USER: gq
+      POSTGRES_PASSWORD: gqpass
+      POSTGRES_DB: grounded
+      AGENT_RO_PASSWORD: agentro
+      PGHOST: localhost
+      PGPASSWORD: gqpass
+      PYTHONPATH: ${{ github.workspace }}
+      DBT_PROFILES_DIR: ${{ github.workspace }}/dbt_project
+      MLFLOW_TRACKING_URI: http://127.0.0.1:5000
+      GIT_SHA: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: sudo apt-get update && sudo apt-get install -y postgresql-client
+      - run: pip install -r requirements.txt && pip install -r requirements-dbt.txt
+      - name: Create schemas and roles
+        run: POSTGRES_USER=gq POSTGRES_DB=grounded bash docker/postgres-init/01_init.sh
+      - name: Load synthetic bronze data
+        run: python -m ingestion.synthetic_backfill --days 400
+      - name: dbt seed, run and test
+        run: cd dbt_project && dbt seed && dbt run && dbt test
+      - name: Train, quality gate and integration tests
+        run: |
+          mlflow server --backend-store-uri sqlite:///mlflow.db --serve-artifacts \
+            --artifacts-destination ./mlartifacts --host 127.0.0.1 --port 5000 > /tmp/mlflow.log 2>&1 &
+          for i in $(seq 1 60); do
+            if curl --fail --silent http://127.0.0.1:5000/health >/dev/null; then break; fi
+            sleep 1
+          done
+          curl --fail --silent http://127.0.0.1:5000/health
+          python -m ml.train
+          python -m ml.promote --fail-on-reject
+          python -m ml.predict_batch
+          pytest -q tests

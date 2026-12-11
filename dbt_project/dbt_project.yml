@@ -1,0 +1,28 @@
+name: groundedquery
+version: "1.0.0"
+config-version: 2
+profile: groundedquery
+
+model-paths: ["models"]
+seed-paths: ["seeds"]
+test-paths: ["tests"]
+macro-paths: ["macros"]
+
+models:
+  groundedquery:
+    silver:
+      +materialized: table
+      +schema: silver
+    gold:
+      +materialized: table
+      +schema: gold
+
+seeds:
+  groundedquery:
+    +schema: silver
+    state_aliases:
+      +column_types:
+        alias_key: varchar(80)
+        standard_name: varchar(100)
+
+clean-targets: ["target", "dbt_packages"]

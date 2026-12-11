@@ -1,0 +1,7 @@
+FROM apache/airflow:2.9.3-python3.11
+# Keep dbt and the project's ML libraries out of Airflow's dependency environment.
+COPY requirements.txt requirements-dbt.txt /tmp/
+RUN python -m venv /opt/airflow/dbt_venv \
+ && /opt/airflow/dbt_venv/bin/pip install --no-cache-dir -r /tmp/requirements-dbt.txt \
+ && python -m venv /opt/airflow/ml_venv \
+ && /opt/airflow/ml_venv/bin/pip install --no-cache-dir -r /tmp/requirements.txt

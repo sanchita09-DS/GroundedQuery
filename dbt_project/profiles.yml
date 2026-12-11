@@ -1,0 +1,13 @@
+groundedquery:
+  target: dev
+  outputs:
+    dev:
+      type: postgres
+      host: "{{ env_var('POSTGRES_HOST', 'localhost') }}"
+      user: "{{ env_var('POSTGRES_USER', 'gq') }}"
+      password: "{{ env_var('POSTGRES_PASSWORD', 'gqpass') }}"
+      port: "{{ env_var('POSTGRES_PORT', '5432') | as_number }}"
+      dbname: "{{ env_var('POSTGRES_DB', 'grounded') }}"
+      schema: public
+      threads: 4
+      connect_timeout: 10

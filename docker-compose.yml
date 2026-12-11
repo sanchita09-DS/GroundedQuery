@@ -1,0 +1,187 @@
+# GroundedQuery: start the local stack with `docker compose up -d --build`.
+name: groundedquery
+
+x-app: &app
+  build:
+    context: .
+    dockerfile: docker/Dockerfile.app
+  image: groundedquery-app
+  env_file: .env
+  volumes:
+    - .:/app
+  environment:
+    POSTGRES_HOST: postgres
+    PYTHONPATH: /app
+
+services:
+  postgres:
+    image: postgres:16
+    env_file: .env
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-gq}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-gqpass}
+      POSTGRES_DB: ${POSTGRES_DB:-grounded}
+      AGENT_RO_PASSWORD: ${AGENT_RO_PASSWORD:-agentro}
+    ports:
+      - "${POSTGRES_EXPOSE_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./docker/postgres-init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-gq} -d ${POSTGRES_DB:-grounded}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  mlflow:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.mlflow
+    image: groundedquery-mlflow
+    env_file: .env
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "5000:5000"
+    volumes:
+      - mlartifacts:/mlartifacts
+    command: >
+      bash -c "mlflow server
+      --backend-store-uri postgresql+psycopg2://$${POSTGRES_USER}:$${POSTGRES_PASSWORD}@postgres:5432/mlflow
+      --serve-artifacts --artifacts-destination /mlartifacts
+      --host 0.0.0.0 --port 5000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5000/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+    restart: unless-stopped
+
+  airflow:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.airflow
+    image: groundedquery-airflow
+    env_file: .env
+    user: "${AIRFLOW_UID:-50000}:0"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mlflow:
+        condition: service_started
+    environment:
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER:-gq}:${POSTGRES_PASSWORD:-gqpass}@postgres:5432/airflow
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__DAGS_FOLDER: /opt/project/airflow/dags
+      AIRFLOW__WEBSERVER__EXPOSE_CONFIG: "true"
+      AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_SECRET_KEY:-groundedquery-local-dev-only}
+      PYTHONPATH: /opt/project
+      POSTGRES_HOST: postgres
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      ML_PY: /opt/airflow/ml_venv/bin/python
+      DBT_BIN: /opt/airflow/dbt_venv/bin/dbt
+      DBT_PROFILES_DIR: /opt/project/dbt_project
+      DBT_TARGET_PATH: /tmp/dbt_target
+      DBT_LOG_PATH: /tmp/dbt_logs
+      REPORT_DIR: /opt/project/reports
+      INGEST_MODE: ${INGEST_MODE:-skip}
+      HOME: /opt/airflow
+    ports:
+      - "8080:8080"
+    volumes:
+      - .:/opt/project
+    command: >
+      bash -c "airflow db migrate &&
+      (airflow users create --username admin --password admin --firstname Admin --lastname User
+      --role Admin --email admin@example.com || true) &&
+      (airflow scheduler &) && exec airflow webserver --port 8080"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/health', timeout=5)"]
+      interval: 20s
+      timeout: 10s
+      retries: 20
+    restart: unless-stopped
+
+  model_api:
+    <<: *app
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mlflow:
+        condition: service_started
+    ports:
+      - "8001:8001"
+    command: uvicorn serving.app:app --host 0.0.0.0 --port 8001
+    restart: unless-stopped
+
+  ollama:
+    image: ollama/ollama:latest
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama:/root/.ollama
+    restart: unless-stopped
+
+  agent_api:
+    <<: *app
+    depends_on:
+      postgres:
+        condition: service_healthy
+      ollama:
+        condition: service_started
+    environment:
+      POSTGRES_HOST: postgres
+      OLLAMA_URL: http://ollama:11434
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3.2:3b}
+      PYTHONPATH: /app
+    ports:
+      - "8002:8002"
+    command: uvicorn agent.app:app --host 0.0.0.0 --port 8002
+    restart: unless-stopped
+
+  ui:
+    <<: *app
+    depends_on:
+      - agent_api
+      - model_api
+    environment:
+      AGENT_API_URL: http://agent_api:8002
+      MODEL_API_URL: http://model_api:8001
+      PYTHONPATH: /app
+    ports:
+      - "8501:8501"
+    command: streamlit run ui/streamlit_app.py --server.port 8501 --server.address 0.0.0.0
+    restart: unless-stopped
+
+  tools:
+    <<: *app
+    profiles: ["tools"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  dbt:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.dbt
+    image: groundedquery-dbt
+    env_file: .env
+    profiles: ["tools"]
+    volumes:
+      - .:/app
+    environment:
+      POSTGRES_HOST: postgres
+      DBT_PROFILES_DIR: /app/dbt_project
+      DBT_TARGET_PATH: /tmp/dbt_target
+      DBT_LOG_PATH: /tmp/dbt_logs
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  pgdata:
+  mlartifacts:
+  ollama:

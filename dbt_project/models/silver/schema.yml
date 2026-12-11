@@ -1,0 +1,20 @@
+version: 2
+
+models:
+  - name: silver_mandi_prices
+    description: "Cleaned, deduplicated daily mandi prices (Rs per quintal)."
+    columns:
+      - name: price_id
+        tests: [unique, not_null]
+      - name: arrival_date
+        tests: [not_null]
+      - name: state
+        tests: [not_null]
+      - name: market
+        tests: [not_null]
+      - name: commodity
+        tests: [not_null]
+      - name: modal_price
+        tests: [not_null]
+      - name: _source
+        tests: [not_null]

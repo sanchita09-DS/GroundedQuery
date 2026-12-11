@@ -1,0 +1,6 @@
+FROM python:3.11-slim
+COPY requirements-dbt.txt /tmp/
+RUN pip install --no-cache-dir -r /tmp/requirements-dbt.txt
+WORKDIR /app/dbt_project
+ENV DBT_PROFILES_DIR=/app/dbt_project DBT_TARGET_PATH=/tmp/dbt_target DBT_LOG_PATH=/tmp/dbt_logs
+ENTRYPOINT ["dbt"]
