@@ -9,8 +9,8 @@ import pandas as pd
 import requests
 import streamlit as st
 
-AGENT_API = os.getenv("AGENT_API_URL", "http://agent-api:8002").rstrip("/")
-MODEL_API = os.getenv("MODEL_API_URL", "http://model-api:8001").rstrip("/")
+AGENT_API = os.getenv("AGENT_API_URL", "http://localhost:8002").rstrip("/")
+MODEL_API = os.getenv("MODEL_API_URL", "http://localhost:8001").rstrip("/")
 AGENT_API_TOKEN = os.getenv("AGENT_API_TOKEN", "")
 
 st.set_page_config(

@@ -9,8 +9,10 @@ import requests
 
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://ollama:11434").rstrip("/")
 OLLAMA_FALLBACK_URL = os.getenv("OLLAMA_FALLBACK_URL", "http://localhost:11434").rstrip("/")
-OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.2:3b")
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.2:1b")
 OLLAMA_TIMEOUT_SECONDS = int(os.getenv("OLLAMA_TIMEOUT_SECONDS", "180"))
+OLLAMA_NUM_CTX = max(256, int(os.getenv("OLLAMA_NUM_CTX", "2048")))
+OLLAMA_NUM_PREDICT = max(32, int(os.getenv("OLLAMA_NUM_PREDICT", "512")))
 
 
 class ModelUnavailable(RuntimeError):
@@ -58,7 +60,11 @@ def chat(
                     "model": OLLAMA_MODEL,
                     "messages": messages,
                     "stream": False,
-                    "options": {"temperature": temperature},
+                    "options": {
+                        "temperature": temperature,
+                        "num_ctx": OLLAMA_NUM_CTX,
+                        "num_predict": OLLAMA_NUM_PREDICT,
+                    },
                 },
                 timeout=(3, request_timeout),
             )
