@@ -22,11 +22,13 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-gqpass}
       POSTGRES_DB: ${POSTGRES_DB:-grounded}
       AGENT_RO_PASSWORD: ${AGENT_RO_PASSWORD:-agentro}
+      OPS_RO_PASSWORD: ${OPS_RO_PASSWORD:-opsro}
     ports:
       - "${POSTGRES_EXPOSE_PORT:-5432}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./docker/postgres-init:/docker-entrypoint-initdb.d:ro
+      - ./scripts:/scripts:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-gq} -d ${POSTGRES_DB:-grounded}"]
       interval: 5s
@@ -90,7 +92,7 @@ services:
       INGEST_MODE: ${INGEST_MODE:-skip}
       HOME: /opt/airflow
     ports:
-      - "8080:8080"
+      - "${AIRFLOW_HOST_PORT:-8085}:8080"
     volumes:
       - .:/opt/project
     command: >
@@ -107,6 +109,11 @@ services:
 
   model_api:
     <<: *app
+    environment:
+      POSTGRES_HOST: postgres
+      AGENT_RO_PASSWORD: ""
+      OPS_RO_PASSWORD: ""
+      PYTHONPATH: /app
     depends_on:
       postgres:
         condition: service_healthy
@@ -119,6 +126,12 @@ services:
 
   ollama:
     image: ollama/ollama:latest
+    mem_limit: ${OLLAMA_MEMORY_LIMIT:-3g}
+    environment:
+      OLLAMA_NUM_PARALLEL: "1"
+      OLLAMA_MAX_LOADED_MODELS: "1"
+      OLLAMA_KEEP_ALIVE: 5m
+      OLLAMA_CONTEXT_LENGTH: ${OLLAMA_CONTEXT_LENGTH:-2048}
     ports:
       - "11434:11434"
     volumes:
@@ -135,7 +148,14 @@ services:
     environment:
       POSTGRES_HOST: postgres
       OLLAMA_URL: http://ollama:11434
-      OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3.2:3b}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3.2:1b}
+      OLLAMA_NUM_CTX: ${OLLAMA_CONTEXT_LENGTH:-2048}
+      OLLAMA_NUM_PREDICT: ${OLLAMA_NUM_PREDICT:-512}
+      READONLY_DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-gq}:${AGENT_RO_PASSWORD:-agentro}@postgres:5432/${POSTGRES_DB:-grounded}
+      OPS_READONLY_DATABASE_URL: postgresql+psycopg2://ops_ro:${OPS_RO_PASSWORD:-opsro}@postgres:5432/${POSTGRES_DB:-grounded}
+      POSTGRES_PASSWORD: ""
+      AGENT_RO_PASSWORD: ""
+      OPS_RO_PASSWORD: ""
       PYTHONPATH: /app
     ports:
       - "8002:8002"
@@ -150,9 +170,12 @@ services:
     environment:
       AGENT_API_URL: http://agent_api:8002
       MODEL_API_URL: http://model_api:8001
+      POSTGRES_PASSWORD: ""
+      AGENT_RO_PASSWORD: ""
+      OPS_RO_PASSWORD: ""
       PYTHONPATH: /app
     ports:
-      - "8501:8501"
+      - "${UI_HOST_PORT:-8501}:8501"
     command: streamlit run ui/streamlit_app.py --server.port 8501 --server.address 0.0.0.0
     restart: unless-stopped
 

@@ -19,17 +19,19 @@ See [the architecture](docs/ARCHITECTURE.md), [operations guide](docs/OPERATIONS
 
 ## Prerequisites
 
-Docker Engine with the Compose plugin (6–8 GB free memory recommended; Ollama model download needs additional disk/RAM), Git, and a terminal. A `data.gov.in` account/API key is optional for the first demo; synthetic data is enough to build all phases. Internet is required to build images and pull the local LLM. You can disable Ollama temporarily and still exercise the model API/ML stack.
+Docker Engine with the Compose plugin, Git, and a terminal. The UI/API and database pipeline can run without downloading a local LLM. Ollama is optional for the Ask tab and can consume several GB of RAM; the sample configuration uses a small 1B model and limits its container memory. On an 8 GB laptop, leave Airflow stopped while testing Ollama. A `data.gov.in` API key is optional; synthetic data is enough to demonstrate the pipeline.
 
 ## Quick start
 
-Run all commands from the repository root.
+Run commands from the repository root. In PowerShell, use `Copy-Item .env.example .env` instead of `cp`.
 
 ```bash
 cp .env.example .env
-# Edit .env: use strong local-only passwords; leave INGEST_MODE=skip until an API key is configured.
+# Local demo only: use simple alphanumeric passwords in .env because Compose builds database URLs.
+# Keep INGEST_MODE=skip until a data.gov.in key is configured.
+docker compose config
 docker compose up -d --build postgres mlflow
-# Wait until PostgreSQL is healthy; first startup initializes the schemas and the airflow/mlflow databases.
+# Wait until PostgreSQL is healthy; first startup creates the schemas and read-only roles.
 docker compose ps
 
 docker compose --profile tools run --rm tools python -m ingestion.synthetic_backfill --days 730
@@ -37,21 +39,48 @@ docker compose --profile tools run --rm dbt seed
 docker compose --profile tools run --rm dbt run
 docker compose --profile tools run --rm dbt test
 
-docker compose up -d --build
-# In another terminal, fetch a local model (first download may take several minutes).
-docker compose exec ollama ollama pull llama3.2:3b
+docker compose --profile tools run --rm tools python -m ml.train
+docker compose --profile tools run --rm tools python -m ml.promote
+docker compose --profile tools run --rm tools python -m ml.predict_batch
+
+# Start only the UI and the services it needs; this does not start Airflow.
+docker compose up -d --build model_api agent_api ui
+docker compose --profile tools run --rm \
+  -e UI_URL=http://ui:8501 \
+  -e AGENT_API_URL=http://agent_api:8002 \
+  -e MODEL_API_URL=http://model_api:8001 \
+  tools python scripts/smoke_check.py
 ```
 
-Then train and promote the first model (the precise commands are also in `docs/OPERATIONS.md`):
+Open the UI at <http://localhost:8501>. The forecast tab is ready after training and promotion. The agent health should show `database: ok`; it will show the local SQL model as unavailable until you optionally pull the model configured in `.env`. MLflow is at <http://localhost:5000>, the prediction API at <http://localhost:8001/docs>, and the agent API at <http://localhost:8002/docs>. These credentials and passwords are for an isolated local demo only—not for a public deployment.
+
+If port 8501 is already occupied, set `UI_HOST_PORT=8502` in `.env`, recreate the UI with `docker compose up -d --force-recreate ui`, and open <http://localhost:8502>.
+
+The smoke-check script verifies that Streamlit answers, the agent reaches PostgreSQL, the `ops_ro` queries work, and the forecast API returns an actual forecast. Run it after initial setup and after changing services; all four lines must print `PASS`.
+
+If this is an existing Postgres volume created before the ops-reader change, apply the idempotent role script once, then recreate the agent API:
 
 ```bash
-docker compose run --rm tools python -m ml.train
-docker compose run --rm tools python -m ml.promote
-# Generate batch forecasts and exercise monitoring.
-docker compose run --rm tools python -m ml.predict_batch
+docker compose exec postgres bash /docker-entrypoint-initdb.d/02_ops_reader.sh
+docker compose up -d --force-recreate agent_api
 ```
 
-Open the UI at <http://localhost:8501>. Airflow is at <http://localhost:8080> (local demo login `admin` / `admin`), MLflow at <http://localhost:5000>, the prediction API at <http://localhost:8001/docs>, and agent API at <http://localhost:8002/docs>. These defaults are for an isolated local demo only—not for a public deployment.
+### Optional local LLM and Airflow
+
+When enough memory is available, download the small configured Ollama model. On an 8 GB machine, stop Airflow first and stop Ollama immediately if the system becomes unresponsive.
+
+```bash
+docker compose stop airflow
+docker compose exec ollama ollama pull llama3.2:1b
+```
+
+Start Airflow only when you want to demonstrate orchestration. It is exposed on host port 8085 by default; change `AIRFLOW_HOST_PORT` in `.env` if that port is occupied.
+
+```bash
+docker compose up -d --build airflow
+```
+
+Airflow is at <http://localhost:8085> (local demo login `admin` / `admin`).
 
 ### Configure real daily ingestion (optional)
 
