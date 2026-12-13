@@ -16,6 +16,7 @@ docker compose config >/dev/null
 
 step "Start PostgreSQL and MLflow"
 docker compose up -d --build postgres mlflow
+docker compose exec -T postgres bash -c 'for attempt in $(seq 1 60); do pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB" && exit 0; sleep 2; done; echo "PostgreSQL did not become ready" >&2; exit 1'
 docker compose exec -T postgres bash /docker-entrypoint-initdb.d/01_init.sh
 docker compose exec -T postgres bash /docker-entrypoint-initdb.d/02_ops_reader.sh
 
