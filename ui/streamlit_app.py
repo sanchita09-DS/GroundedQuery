@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import math
 import os
 from typing import Any
 
+import altair as alt
 import pandas as pd
 import requests
 import streamlit as st
@@ -28,7 +30,8 @@ st.markdown(
              background: linear-gradient(120deg,#123c51 0%,#197c78 72%,#45a68b 100%); margin-bottom: 1.2rem;}
       .hero h1 {margin: 0; font-size: 2rem; color: white;}
       .hero p {margin: .35rem 0 0; opacity: .9;}
-      [data-testid="stMetric"] {background: #f4f8f8; padding: .85rem; border-radius: 12px; border: 1px solid #e4eeee;}
+      [data-testid="stMetric"] {background: #f4f8f8; color: #123c51; padding: .85rem; border-radius: 12px; border: 1px solid #e4eeee;}
+      [data-testid="stMetric"] label, [data-testid="stMetricValue"] {color: #123c51;}
       .trust-note {color: #536873; font-size: .92rem;}
     </style>
     """,
@@ -271,25 +274,161 @@ with tab_forecast:
                 )
                 st.json(forecast)
             else:
+                predicted_val: float | None = None
                 try:
-                    st.metric(
-                        f"{commodity} forecast in {state}", f"₹{float(predicted):,.2f} / quintal"
-                    )
+                    candidate_val = float(predicted)
+                    if math.isfinite(candidate_val):
+                        predicted_val = candidate_val
                 except (TypeError, ValueError):
-                    st.metric(f"{commodity} forecast in {state}", str(predicted))
+                    predicted_val = None
+
+                if predicted_val is None:
+                    st.warning("The model service returned a non-numeric or non-finite prediction.")
+                    st.json(forecast)
+                else:
+                    latest_price = forecast.get("latest_week_avg_price")
+                    delta_text: str | None = None
+                    try:
+                        if latest_price is not None and math.isfinite(float(latest_price)):
+                            diff = predicted_val - float(latest_price)
+                            delta_text = f"{diff:+,.2f} vs latest week"
+                    except (TypeError, ValueError):
+                        delta_text = None
+                    st.metric(
+                        f"{commodity} forecast in {state}",
+                        f"₹{predicted_val:,.2f} / quintal",
+                        delta=delta_text,
+                    )
+
                 week = (
                     forecast.get("forecast_for_week_start")
                     or forecast.get("forecast_for_week")
                     or forecast.get("week_start")
                     or "Next forecast week"
                 )
+                features_week = forecast.get("features_week_start")
                 model_version = (
                     forecast.get("model_version") or forecast.get("version") or "not reported"
                 )
                 alias = forecast.get("alias", "champion")
-                st.write(
-                    f"Forecast week: **{week}** · Model version: **{model_version}** · Registry alias: **{alias}**"
+                meta_parts = []
+                if features_week:
+                    meta_parts.append(f"Latest complete week: **{features_week}**")
+                meta_parts.extend(
+                    [
+                        f"Forecast week: **{week}**",
+                        f"Model version: **{model_version}**",
+                        f"Registry alias: **{alias}**",
+                    ]
                 )
+                st.write(" · ".join(meta_parts))
+
+                if predicted_val is not None:
+                    history_items = forecast.get("history") or []
+                    chart_rows: list[dict[str, Any]] = []
+                    for item in history_items:
+                        if not isinstance(item, dict):
+                            continue
+                        w = item.get("week_start")
+                        p = item.get("price")
+                        try:
+                            p_val = float(p)
+                        except (TypeError, ValueError):
+                            continue
+                        if w and math.isfinite(p_val):
+                            chart_rows.append(
+                                {
+                                    "week_start": str(w),
+                                    "price": p_val,
+                                    "series": "Observed weekly avg",
+                                }
+                            )
+                    if not chart_rows and features_week and forecast.get("latest_week_avg_price") is not None:
+                        try:
+                            lp = float(forecast["latest_week_avg_price"])
+                            if math.isfinite(lp):
+                                chart_rows.append(
+                                    {
+                                        "week_start": str(features_week),
+                                        "price": lp,
+                                        "series": "Observed weekly avg",
+                                    }
+                                )
+                        except (TypeError, ValueError):
+                            pass
+
+                    if week and week != "Next forecast week":
+                        forecast_point = {
+                            "week_start": str(week),
+                            "price": round(predicted_val, 2),
+                            "series": "Next-week forecast",
+                        }
+                        if chart_rows:
+                            last_obs = chart_rows[-1]
+                            connector_df = pd.DataFrame(
+                                [
+                                    {"week_start": last_obs["week_start"], "price": last_obs["price"]},
+                                    {"week_start": forecast_point["week_start"], "price": forecast_point["price"]},
+                                ]
+                            )
+                            connector_df["week_dt"] = pd.to_datetime(connector_df["week_start"])
+                        else:
+                            connector_df = None
+                        chart_rows.append(forecast_point)
+                        chart_df = pd.DataFrame(chart_rows)
+                        chart_df["week_dt"] = pd.to_datetime(chart_df["week_start"], errors="coerce")
+                        chart_df = chart_df.dropna(subset=["week_dt"])
+                        if not chart_df.empty:
+                            obs_df = chart_df[chart_df["series"] == "Observed weekly avg"]
+                            fc_df = chart_df[chart_df["series"] == "Next-week forecast"]
+                            color_scale = alt.Scale(
+                                domain=["Observed weekly avg", "Next-week forecast"],
+                                range=["#197c78", "#d95f02"],
+                            )
+                            layers: list[alt.Chart] = []
+                            if not obs_df.empty:
+                                layers.append(
+                                    alt.Chart(obs_df)
+                                    .mark_line(strokeWidth=2.5)
+                                    .encode(
+                                        x=alt.X("week_dt:T", title="Week"),
+                                        y=alt.Y("price:Q", title="Price (₹ / quintal)", scale=alt.Scale(zero=False)),
+                                        color=alt.Color("series:N", scale=color_scale, legend=alt.Legend(title="Series")),
+                                    )
+                                )
+                            if connector_df is not None and not connector_df.empty:
+                                layers.append(
+                                    alt.Chart(connector_df)
+                                    .mark_line(strokeDash=[5, 4], strokeWidth=2, color="#d95f02")
+                                    .encode(x="week_dt:T", y="price:Q")
+                                )
+                            points = (
+                                alt.Chart(chart_df)
+                                .mark_point(filled=True, size=75)
+                                .encode(
+                                    x=alt.X("week_dt:T", title="Week"),
+                                    y=alt.Y("price:Q", title="Price (₹ / quintal)", scale=alt.Scale(zero=False)),
+                                    color=alt.Color("series:N", scale=color_scale, legend=alt.Legend(title="Series")),
+                                    tooltip=[
+                                        alt.Tooltip("week_start:N", title="Week"),
+                                        alt.Tooltip("price:Q", title="Price (₹/q)", format=",.2f"),
+                                        alt.Tooltip("series:N", title="Series"),
+                                    ],
+                                )
+                            )
+                            layers.append(points)
+                            if not fc_df.empty:
+                                layers.append(
+                                    alt.Chart(fc_df)
+                                    .mark_point(filled=True, size=140, color="#d95f02")
+                                    .encode(x="week_dt:T", y="price:Q")
+                                )
+                            chart = alt.layer(*layers).properties(height=340).interactive()
+                            st.altair_chart(chart, use_container_width=True)
+                        else:
+                            st.info("No valid forecast dates were returned to render the chart.")
+                    else:
+                        st.info("No forecast week date was returned to render the chart.")
                 st.caption(
                     "The forecast is advisory. Check the System health tab for service availability and audit records."
                 )

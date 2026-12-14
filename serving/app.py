@@ -5,6 +5,7 @@ Run: ``uvicorn serving.app:app --host 0.0.0.0 --port 8001``.
 
 from __future__ import annotations
 
+import math
 import sys
 from contextlib import asynccontextmanager
 from threading import RLock
@@ -110,7 +111,7 @@ def predict(request: PredictRequest) -> dict[str, object]:
     query = text("""
         SELECT * FROM gold.gold_ml_features
         WHERE lower(state) = lower(:state) AND lower(commodity) = lower(:commodity)
-        ORDER BY week_start DESC LIMIT 1
+        ORDER BY week_start DESC LIMIT 26
     """)
     try:
         row = pd.read_sql(
@@ -123,19 +124,37 @@ def predict(request: PredictRequest) -> dict[str, object]:
             status_code=404, detail=f"No feature data for {request.state} / {request.commodity}"
         )
 
+    latest = row.iloc[[0]]
     try:
-        prediction = float(model.predict(prepare_X(row))[0])
+        prediction = float(model.predict(prepare_X(latest))[0])
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Model prediction failed: {exc}") from exc
-    feature_week = pd.Timestamp(row["week_start"].iloc[0])
+    if not math.isfinite(prediction):
+        raise HTTPException(status_code=500, detail="Model returned a non-finite prediction")
+    latest_price = float(latest["price_t"].iloc[0])
+    if not math.isfinite(latest_price):
+        raise HTTPException(status_code=500, detail="Latest feature price is non-finite")
+    feature_week = pd.Timestamp(latest["week_start"].iloc[0])
     target_week = (feature_week + pd.Timedelta(days=7)).date()
+    history_rows = row.sort_values("week_start", ascending=True)
+    history = [
+        {
+            "week_start": str(pd.Timestamp(item["week_start"]).date()),
+            "price": round(float(item["price_t"]), 2),
+        }
+        for _, item in history_rows.iterrows()
+        if pd.notna(item["price_t"]) and math.isfinite(float(item["price_t"]))
+    ]
     response = {
-        "state": str(row["state"].iloc[0]),
-        "commodity": str(row["commodity"].iloc[0]),
+        "state": str(latest["state"].iloc[0]),
+        "commodity": str(latest["commodity"].iloc[0]),
+        "features_week_start": str(feature_week.date()),
         "forecast_for_week_start": str(target_week),
         "predicted_price_rs_per_quintal": round(prediction, 2),
-        "latest_week_avg_price": float(row["price_t"].iloc[0]),
+        "latest_week_avg_price": latest_price,
         "model_version": str(version),
+        "alias": CHAMPION,
+        "history": history,
     }
     try:
         oplog.insert(
