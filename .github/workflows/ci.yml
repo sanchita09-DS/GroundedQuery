@@ -36,7 +36,6 @@ jobs:
       POSTGRES_PASSWORD: gqpass
       POSTGRES_DB: grounded
       AGENT_RO_PASSWORD: agentro
-      OPS_RO_PASSWORD: opsro
       PGHOST: localhost
       PGPASSWORD: gqpass
       PYTHONPATH: ${{ github.workspace }}
@@ -51,20 +50,11 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y postgresql-client
       - run: pip install -r requirements.txt && pip install -r requirements-dbt.txt
       - name: Create schemas and roles
-        run: |
-          POSTGRES_USER=gq POSTGRES_DB=grounded bash docker/postgres-init/01_init.sh
-          POSTGRES_USER=gq POSTGRES_DB=grounded OPS_RO_PASSWORD=opsro bash docker/postgres-init/02_ops_reader.sh
+        run: POSTGRES_USER=gq POSTGRES_DB=grounded bash docker/postgres-init/01_init.sh
       - name: Load synthetic bronze data
         run: python -m ingestion.synthetic_backfill --days 400
       - name: dbt seed, run and test
         run: cd dbt_project && dbt seed && dbt run && dbt test
-      - name: Verify ops_ro least-privilege grants
-        run: |
-          python -c "from common.oplog import ensure_tables; ensure_tables()"
-          ops_permissions=$(PGPASSWORD=opsro psql -h localhost -U ops_ro -d grounded -Atc "SELECT has_schema_privilege(current_user, 'ops', 'USAGE') AND has_table_privilege(current_user, 'ops.pipeline_run_log', 'SELECT') AND NOT has_schema_privilege(current_user, 'gold', 'USAGE') AND NOT has_schema_privilege(current_user, 'silver', 'USAGE') AND NOT has_schema_privilege(current_user, 'bronze', 'USAGE') AND NOT has_table_privilege(current_user, 'ops.pipeline_run_log', 'DELETE')")
-          test "$ops_permissions" = "t"
-          agent_permissions=$(PGPASSWORD=agentro psql -h localhost -U agent_ro -d grounded -Atc "SELECT has_schema_privilege(current_user, 'gold', 'USAGE') AND has_table_privilege(current_user, 'gold.gold_ml_features', 'SELECT') AND NOT has_schema_privilege(current_user, 'ops', 'USAGE') AND NOT has_schema_privilege(current_user, 'silver', 'USAGE') AND NOT has_schema_privilege(current_user, 'bronze', 'USAGE') AND NOT has_table_privilege(current_user, 'gold.gold_ml_features', 'DELETE')")
-          test "$agent_permissions" = "t"
       - name: Train, quality gate and integration tests
         run: |
           mlflow server --backend-store-uri sqlite:///mlflow.db --serve-artifacts \

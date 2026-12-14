@@ -1,0 +1,40 @@
+{
+  "family": "groundedquery-prod-ui",
+  "networkMode": "awsvpc",
+  "requiresCompatibilities": ["FARGATE"],
+  "cpu": "512",
+  "memory": "1024",
+  "executionRoleArn": "arn:aws:iam::<ACCOUNT_ID>:role/groundedquery-ecs-execution-role",
+  "taskRoleArn": "arn:aws:iam::<ACCOUNT_ID>:role/groundedquery-web-agent-task-role",
+  "containerDefinitions": [
+    {
+      "name": "ui",
+      "image": "<ACCOUNT_ID>.dkr.ecr.<REGION>.amazonaws.com/groundedquery-app:latest",
+      "essential": true,
+      "command": ["streamlit", "run", "ui/streamlit_app.py", "--server.port", "8501", "--server.address", "0.0.0.0", "--server.headless", "true"],
+      "portMappings": [{"containerPort": 8501, "protocol": "tcp"}],
+      "environment": [
+        {"name": "AGENT_API_URL", "value": "http://agent-api.groundedquery.local:8002"},
+        {"name": "MODEL_API_URL", "value": "http://model-api.groundedquery.local:8001"}
+      ],
+      "secrets": [
+        {"name": "AGENT_API_TOKEN", "valueFrom": "arn:aws:secretsmanager:<REGION>:<ACCOUNT_ID>:secret:groundedquery/prod/app-secrets:AGENT_API_TOKEN::"}
+      ],
+      "healthCheck": {
+        "command": ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=3)\" || exit 1"],
+        "interval": 30,
+        "timeout": 5,
+        "retries": 3,
+        "startPeriod": 25
+      },
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ecs/groundedquery-prod/ui",
+          "awslogs-region": "<REGION>",
+          "awslogs-stream-prefix": "ui"
+        }
+      }
+    }
+  ]
+}

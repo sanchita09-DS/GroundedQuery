@@ -1,0 +1,885 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  GroundedQuery MLOps AWS Production Stack: VPC (public ALB + private ECS/RDS subnets),
+  ECR repositories, S3 artifact bucket, RDS PostgreSQL (private), Secrets Manager,
+  CloudWatch Logs, ECS Fargate services (MLflow, Model API, Agent API, Streamlit UI),
+  Cloud Map service discovery, and Application Load Balancer.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: groundedquery
+  EnvironmentName:
+    Type: String
+    Default: prod
+  ImageTag:
+    Type: String
+    Default: latest
+  GroqModel:
+    Type: String
+    Default: llama-3.3-70b-versatile
+  DbInstanceClass:
+    Type: String
+    Default: db.t4g.micro
+  DbAllocatedStorage:
+    Type: Number
+    Default: 20
+    MinValue: 20
+  AllowedIngressCidr:
+    Type: String
+    Default: 0.0.0.0/0
+    Description: Restrict to your campus/office IP CIDR for tighter access control.
+  CertificateArn:
+    Type: String
+    Default: ""
+    Description: Optional ACM certificate ARN to enable HTTPS (port 443) on the ALB.
+
+Conditions:
+  HasCertificate: !Not [!Equals [!Ref CertificateArn, ""]]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Networking (Public ALB subnets + Private ECS & RDS subnets)
+  # ---------------------------------------------------------------------------
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.20.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-${EnvironmentName}-vpc"
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+
+  VPCGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref VPC
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      CidrBlock: 10.20.1.0/24
+      MapPublicIpOnLaunch: true
+
+  PublicSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      CidrBlock: 10.20.2.0/24
+      MapPublicIpOnLaunch: true
+
+  PrivateSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      CidrBlock: 10.20.11.0/24
+      MapPublicIpOnLaunch: false
+
+  PrivateSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      CidrBlock: 10.20.12.0/24
+      MapPublicIpOnLaunch: false
+
+  NatEip:
+    Type: AWS::EC2::EIP
+    DependsOn: VPCGatewayAttachment
+    Properties:
+      Domain: vpc
+
+  NatGateway:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: !GetAtt NatEip.AllocationId
+      SubnetId: !Ref PublicSubnetA
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: VPCGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnetARouteAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetA
+      RouteTableId: !Ref PublicRouteTable
+
+  PublicSubnetBRouteAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetB
+      RouteTableId: !Ref PublicRouteTable
+
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+
+  PrivateRoute:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway
+
+  PrivateSubnetARouteAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetA
+      RouteTableId: !Ref PrivateRouteTable
+
+  PrivateSubnetBRouteAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetB
+      RouteTableId: !Ref PrivateRouteTable
+
+  # ---------------------------------------------------------------------------
+  # Security Groups (Least-Privilege Network Segmentation)
+  # ---------------------------------------------------------------------------
+  ALBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Public ALB ingress
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: !Ref AllowedIngressCidr
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: !Ref AllowedIngressCidr
+
+  ECSSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: ECS tasks allow traffic only from ALB or internal ECS services
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 8501
+          ToPort: 8501
+          SourceSecurityGroupId: !Ref ALBSecurityGroup
+
+  ECSInternal5000:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref ECSSecurityGroup
+      IpProtocol: tcp
+      FromPort: 5000
+      ToPort: 5000
+      SourceSecurityGroupId: !Ref ECSSecurityGroup
+
+  ECSInternal8001:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref ECSSecurityGroup
+      IpProtocol: tcp
+      FromPort: 8001
+      ToPort: 8001
+      SourceSecurityGroupId: !Ref ECSSecurityGroup
+
+  ECSInternal8002:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref ECSSecurityGroup
+      IpProtocol: tcp
+      FromPort: 8002
+      ToPort: 8002
+      SourceSecurityGroupId: !Ref ECSSecurityGroup
+
+  RDSSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Private RDS PostgreSQL accessible only from ECS tasks
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          SourceSecurityGroupId: !Ref ECSSecurityGroup
+
+  # ---------------------------------------------------------------------------
+  # Persistent Storage: Private RDS PostgreSQL + Encrypted S3 Bucket + ECR
+  # ---------------------------------------------------------------------------
+  DBSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Private subnets for GroundedQuery RDS PostgreSQL
+      SubnetIds:
+        - !Ref PrivateSubnetA
+        - !Ref PrivateSubnetB
+
+  DbMasterSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub "${ProjectName}/${EnvironmentName}/db-master"
+      Description: Generated master credentials for GroundedQuery RDS PostgreSQL
+      GenerateSecretString:
+        SecretStringTemplate: '{"username":"gq"}'
+        GenerateStringKey: password
+        PasswordLength: 24
+        ExcludePunctuation: true
+
+  AppSecrets:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub "${ProjectName}/${EnvironmentName}/app-secrets"
+      Description: Application API keys and restricted DB role secrets (update values after creation)
+      SecretString: !Sub |
+        {
+          "GROQ_API_KEY": "REPLACE_WITH_REAL_GROQ_API_KEY",
+          "AGENT_API_TOKEN": "REPLACE_WITH_RANDOM_BEARER_TOKEN",
+          "AGENT_RO_PASSWORD": "REPLACE_WITH_AGENT_RO_PASSWORD",
+          "OPS_RO_PASSWORD": "REPLACE_WITH_OPS_RO_PASSWORD",
+          "OPS_READONLY_DATABASE_URL": "postgresql+psycopg2://ops_ro:REPLACE_WITH_OPS_RO_PASSWORD@${PostgresDB.Endpoint.Address}:5432/grounded",
+          "DATA_GOV_API_KEY": "PASTE_YOUR_KEY_HERE"
+        }
+
+  PostgresDB:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      DBInstanceIdentifier: !Sub "${ProjectName}-${EnvironmentName}-pg"
+      Engine: postgres
+      EngineVersion: "16.3"
+      DBInstanceClass: !Ref DbInstanceClass
+      AllocatedStorage: !Ref DbAllocatedStorage
+      StorageType: gp3
+      StorageEncrypted: true
+      DBName: grounded
+      MasterUsername: gq
+      MasterUserPassword: !Sub "{{resolve:secretsmanager:${DbMasterSecret}:SecretString:password}}"
+      DBSubnetGroupName: !Ref DBSubnetGroup
+      VPCSecurityGroups:
+        - !Ref RDSSecurityGroup
+      PubliclyAccessible: false
+      BackupRetentionPeriod: 7
+      MultiAZ: false
+
+  ArtifactsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${ProjectName}-${EnvironmentName}-artifacts-${AWS::AccountId}-${AWS::Region}"
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration:
+        Status: Enabled
+
+  AppRepository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Sub "${ProjectName}-app"
+      ImageScanningConfiguration:
+        ScanOnPush: true
+
+  MlflowRepository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Sub "${ProjectName}-mlflow"
+      ImageScanningConfiguration:
+        ScanOnPush: true
+
+  DbtRepository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Sub "${ProjectName}-dbt"
+      ImageScanningConfiguration:
+        ScanOnPush: true
+
+  # ---------------------------------------------------------------------------
+  # IAM Roles (Least Privilege)
+  # ---------------------------------------------------------------------------
+  ECSTaskExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: ReadScopedSecrets
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource:
+                  - !Ref DbMasterSecret
+                  - !Ref AppSecrets
+
+  MlArtifactTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ScopedS3ArtifactsAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:ListBucket
+                Resource: !GetAtt ArtifactsBucket.Arn
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                Resource: !Sub "${ArtifactsBucket.Arn}/*"
+
+  WebAndAgentTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+
+  # ---------------------------------------------------------------------------
+  # CloudWatch Log Groups
+  # ---------------------------------------------------------------------------
+  MlflowLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/ecs/${ProjectName}-${EnvironmentName}/mlflow"
+      RetentionInDays: 14
+
+  ModelApiLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/ecs/${ProjectName}-${EnvironmentName}/model-api"
+      RetentionInDays: 14
+
+  AgentApiLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/ecs/${ProjectName}-${EnvironmentName}/agent-api"
+      RetentionInDays: 14
+
+  UiLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/ecs/${ProjectName}-${EnvironmentName}/ui"
+      RetentionInDays: 14
+
+  JobsLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/ecs/${ProjectName}-${EnvironmentName}/jobs"
+      RetentionInDays: 14
+
+  # ---------------------------------------------------------------------------
+  # ECS Cluster, Service Discovery, and Application Load Balancer
+  # ---------------------------------------------------------------------------
+  ECSCluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: !Sub "${ProjectName}-${EnvironmentName}"
+      ClusterSettings:
+        - Name: containerInsights
+          Value: enabled
+
+  ServiceDiscoveryNamespace:
+    Type: AWS::ServiceDiscovery::PrivateDnsNamespace
+    Properties:
+      Name: !Sub "${ProjectName}.local"
+      Vpc: !Ref VPC
+
+  MlflowDiscoveryService:
+    Type: AWS::ServiceDiscovery::Service
+    Properties:
+      Name: mlflow
+      DnsConfig:
+        NamespaceId: !Ref ServiceDiscoveryNamespace
+        DnsRecords:
+          - Type: A
+            TTL: 10
+
+  ModelApiDiscoveryService:
+    Type: AWS::ServiceDiscovery::Service
+    Properties:
+      Name: model-api
+      DnsConfig:
+        NamespaceId: !Ref ServiceDiscoveryNamespace
+        DnsRecords:
+          - Type: A
+            TTL: 10
+
+  AgentApiDiscoveryService:
+    Type: AWS::ServiceDiscovery::Service
+    Properties:
+      Name: agent-api
+      DnsConfig:
+        NamespaceId: !Ref ServiceDiscoveryNamespace
+        DnsRecords:
+          - Type: A
+            TTL: 10
+
+  ALB:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub "${ProjectName}-${EnvironmentName}-alb"
+      Scheme: internet-facing
+      Type: application
+      SecurityGroups:
+        - !Ref ALBSecurityGroup
+      Subnets:
+        - !Ref PublicSubnetA
+        - !Ref PublicSubnetB
+
+  UiTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub "${ProjectName}-${EnvironmentName}-ui-tg"
+      Port: 8501
+      Protocol: HTTP
+      VpcId: !Ref VPC
+      TargetType: ip
+      HealthCheckPath: /_stcore/health
+      HealthCheckIntervalSeconds: 30
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+
+  HttpListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref ALB
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref UiTargetGroup
+
+  HttpsListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Condition: HasCertificate
+    Properties:
+      LoadBalancerArn: !Ref ALB
+      Port: 443
+      Protocol: HTTPS
+      Certificates:
+        - CertificateArn: !Ref CertificateArn
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref UiTargetGroup
+
+  # ---------------------------------------------------------------------------
+  # ECS Task Definitions & Services
+  # ---------------------------------------------------------------------------
+  MlflowTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub "${ProjectName}-${EnvironmentName}-mlflow"
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: "512"
+      Memory: "1024"
+      ExecutionRoleArn: !GetAtt ECSTaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt MlArtifactTaskRole.Arn
+      ContainerDefinitions:
+        - Name: mlflow
+          Image: !Sub "${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${MlflowRepository}:${ImageTag}"
+          PortMappings:
+            - ContainerPort: 5000
+          Environment:
+            - Name: POSTGRES_HOST
+              Value: !GetAtt PostgresDB.Endpoint.Address
+            - Name: POSTGRES_PORT
+              Value: "5432"
+            - Name: POSTGRES_USER
+              Value: gq
+            - Name: MLFLOW_ARTIFACTS_DESTINATION
+              Value: !Sub "s3://${ArtifactsBucket}/mlflow-artifacts"
+          Secrets:
+            - Name: POSTGRES_PASSWORD
+              ValueFrom: !Sub "${DbMasterSecret}:password::"
+          HealthCheck:
+            Command: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/health', timeout=3)\" || exit 1"]
+            Interval: 30
+            Timeout: 5
+            Retries: 3
+            StartPeriod: 30
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref MlflowLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: mlflow
+
+  ModelApiTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub "${ProjectName}-${EnvironmentName}-model-api"
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: "512"
+      Memory: "1024"
+      ExecutionRoleArn: !GetAtt ECSTaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt MlArtifactTaskRole.Arn
+      ContainerDefinitions:
+        - Name: model-api
+          Image: !Sub "${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${AppRepository}:${ImageTag}"
+          Command: ["uvicorn", "serving.app:app", "--host", "0.0.0.0", "--port", "8001"]
+          PortMappings:
+            - ContainerPort: 8001
+          Environment:
+            - Name: POSTGRES_HOST
+              Value: !GetAtt PostgresDB.Endpoint.Address
+            - Name: POSTGRES_PORT
+              Value: "5432"
+            - Name: POSTGRES_DB
+              Value: grounded
+            - Name: POSTGRES_USER
+              Value: gq
+            - Name: MLFLOW_TRACKING_URI
+              Value: !Sub "http://mlflow.${ProjectName}.local:5000"
+            - Name: MODEL_NAME
+              Value: mandi-price-forecaster
+          Secrets:
+            - Name: POSTGRES_PASSWORD
+              ValueFrom: !Sub "${DbMasterSecret}:password::"
+          HealthCheck:
+            Command: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=3)\" || exit 1"]
+            Interval: 30
+            Timeout: 5
+            Retries: 3
+            StartPeriod: 20
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref ModelApiLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: model-api
+
+  AgentApiTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub "${ProjectName}-${EnvironmentName}-agent-api"
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: "512"
+      Memory: "1024"
+      ExecutionRoleArn: !GetAtt ECSTaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt WebAndAgentTaskRole.Arn
+      ContainerDefinitions:
+        - Name: agent-api
+          Image: !Sub "${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${AppRepository}:${ImageTag}"
+          Command: ["uvicorn", "agent.app:app", "--host", "0.0.0.0", "--port", "8002"]
+          PortMappings:
+            - ContainerPort: 8002
+          Environment:
+            - Name: POSTGRES_HOST
+              Value: !GetAtt PostgresDB.Endpoint.Address
+            - Name: POSTGRES_PORT
+              Value: "5432"
+            - Name: POSTGRES_DB
+              Value: grounded
+            - Name: LLM_PROVIDER
+              Value: groq
+            - Name: GROQ_MODEL
+              Value: !Ref GroqModel
+            - Name: MLFLOW_TRACKING_URI
+              Value: !Sub "http://mlflow.${ProjectName}.local:5000"
+          Secrets:
+            - Name: GROQ_API_KEY
+              ValueFrom: !Sub "${AppSecrets}:GROQ_API_KEY::"
+            - Name: AGENT_API_TOKEN
+              ValueFrom: !Sub "${AppSecrets}:AGENT_API_TOKEN::"
+            - Name: AGENT_RO_PASSWORD
+              ValueFrom: !Sub "${AppSecrets}:AGENT_RO_PASSWORD::"
+            - Name: OPS_READONLY_DATABASE_URL
+              ValueFrom: !Sub "${AppSecrets}:OPS_READONLY_DATABASE_URL::"
+          HealthCheck:
+            Command: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/health', timeout=3)\" || exit 1"]
+            Interval: 30
+            Timeout: 5
+            Retries: 3
+            StartPeriod: 20
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref AgentApiLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: agent-api
+
+  UiTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub "${ProjectName}-${EnvironmentName}-ui"
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: "512"
+      Memory: "1024"
+      ExecutionRoleArn: !GetAtt ECSTaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt WebAndAgentTaskRole.Arn
+      ContainerDefinitions:
+        - Name: ui
+          Image: !Sub "${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${AppRepository}:${ImageTag}"
+          Command: ["streamlit", "run", "ui/streamlit_app.py", "--server.port", "8501", "--server.address", "0.0.0.0", "--server.headless", "true"]
+          PortMappings:
+            - ContainerPort: 8501
+          Environment:
+            - Name: AGENT_API_URL
+              Value: !Sub "http://agent-api.${ProjectName}.local:8002"
+            - Name: MODEL_API_URL
+              Value: !Sub "http://model-api.${ProjectName}.local:8001"
+          Secrets:
+            - Name: AGENT_API_TOKEN
+              ValueFrom: !Sub "${AppSecrets}:AGENT_API_TOKEN::"
+          HealthCheck:
+            Command: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=3)\" || exit 1"]
+            Interval: 30
+            Timeout: 5
+            Retries: 3
+            StartPeriod: 25
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref UiLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: ui
+
+  JobsTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub "${ProjectName}-${EnvironmentName}-jobs"
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: "1024"
+      Memory: "2048"
+      ExecutionRoleArn: !GetAtt ECSTaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt MlArtifactTaskRole.Arn
+      ContainerDefinitions:
+        - Name: jobs
+          Image: !Sub "${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${AppRepository}:${ImageTag}"
+          Command: ["python", "-m", "ml.train"]
+          Environment:
+            - Name: POSTGRES_HOST
+              Value: !GetAtt PostgresDB.Endpoint.Address
+            - Name: POSTGRES_PORT
+              Value: "5432"
+            - Name: POSTGRES_DB
+              Value: grounded
+            - Name: POSTGRES_USER
+              Value: gq
+            - Name: MLFLOW_TRACKING_URI
+              Value: !Sub "http://mlflow.${ProjectName}.local:5000"
+            - Name: MODEL_NAME
+              Value: mandi-price-forecaster
+          Secrets:
+            - Name: POSTGRES_PASSWORD
+              ValueFrom: !Sub "${DbMasterSecret}:password::"
+            - Name: DATA_GOV_API_KEY
+              ValueFrom: !Sub "${AppSecrets}:DATA_GOV_API_KEY::"
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref JobsLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: jobs
+
+  DbtTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub "${ProjectName}-${EnvironmentName}-dbt"
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: "512"
+      Memory: "1024"
+      ExecutionRoleArn: !GetAtt ECSTaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt WebAndAgentTaskRole.Arn
+      ContainerDefinitions:
+        - Name: dbt
+          Image: !Sub "${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${DbtRepository}:${ImageTag}"
+          Command: ["run"]
+          Environment:
+            - Name: POSTGRES_HOST
+              Value: !GetAtt PostgresDB.Endpoint.Address
+            - Name: POSTGRES_PORT
+              Value: "5432"
+            - Name: POSTGRES_DB
+              Value: grounded
+            - Name: POSTGRES_USER
+              Value: gq
+          Secrets:
+            - Name: POSTGRES_PASSWORD
+              ValueFrom: !Sub "${DbMasterSecret}:password::"
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref JobsLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: dbt
+
+  MlflowService:
+    Type: AWS::ECS::Service
+    Properties:
+      ServiceName: mlflow
+      Cluster: !Ref ECSCluster
+      TaskDefinition: !Ref MlflowTaskDefinition
+      DesiredCount: 0
+      LaunchType: FARGATE
+      DeploymentConfiguration:
+        DeploymentCircuitBreaker:
+          Enable: true
+          Rollback: true
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          SecurityGroups: [!Ref ECSSecurityGroup]
+          Subnets: [!Ref PrivateSubnetA, !Ref PrivateSubnetB]
+      ServiceRegistries:
+        - RegistryArn: !GetAtt MlflowDiscoveryService.Arn
+
+  ModelApiService:
+    Type: AWS::ECS::Service
+    Properties:
+      ServiceName: model-api
+      Cluster: !Ref ECSCluster
+      TaskDefinition: !Ref ModelApiTaskDefinition
+      DesiredCount: 0
+      LaunchType: FARGATE
+      DeploymentConfiguration:
+        DeploymentCircuitBreaker:
+          Enable: true
+          Rollback: true
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          SecurityGroups: [!Ref ECSSecurityGroup]
+          Subnets: [!Ref PrivateSubnetA, !Ref PrivateSubnetB]
+      ServiceRegistries:
+        - RegistryArn: !GetAtt ModelApiDiscoveryService.Arn
+
+  AgentApiService:
+    Type: AWS::ECS::Service
+    Properties:
+      ServiceName: agent-api
+      Cluster: !Ref ECSCluster
+      TaskDefinition: !Ref AgentApiTaskDefinition
+      DesiredCount: 0
+      LaunchType: FARGATE
+      DeploymentConfiguration:
+        DeploymentCircuitBreaker:
+          Enable: true
+          Rollback: true
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          SecurityGroups: [!Ref ECSSecurityGroup]
+          Subnets: [!Ref PrivateSubnetA, !Ref PrivateSubnetB]
+      ServiceRegistries:
+        - RegistryArn: !GetAtt AgentApiDiscoveryService.Arn
+
+  UiService:
+    Type: AWS::ECS::Service
+    DependsOn: HttpListener
+    Properties:
+      ServiceName: ui
+      Cluster: !Ref ECSCluster
+      TaskDefinition: !Ref UiTaskDefinition
+      DesiredCount: 0
+      LaunchType: FARGATE
+      DeploymentConfiguration:
+        DeploymentCircuitBreaker:
+          Enable: true
+          Rollback: true
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          SecurityGroups: [!Ref ECSSecurityGroup]
+          Subnets: [!Ref PrivateSubnetA, !Ref PrivateSubnetB]
+      LoadBalancers:
+        - ContainerName: ui
+          ContainerPort: 8501
+          TargetGroupArn: !Ref UiTargetGroup
+
+  # ---------------------------------------------------------------------------
+  # CloudWatch Monitoring Alarm
+  # ---------------------------------------------------------------------------
+  Alb5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ProjectName}-${EnvironmentName}-alb-5xx"
+      AlarmDescription: Alert when ALB emits HTTP 5xx errors
+      Namespace: AWS/ApplicationELB
+      MetricName: HTTPCode_ELB_5XX_Count
+      Dimensions:
+        - Name: LoadBalancer
+          Value: !GetAtt ALB.LoadBalancerFullName
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+Outputs:
+  ApplicationUrl:
+    Description: Public ALB endpoint for GroundedQuery Streamlit UI
+    Value: !Sub "http://${ALB.DNSName}"
+  RdsEndpoint:
+    Description: Private RDS PostgreSQL endpoint (not publicly accessible)
+    Value: !GetAtt PostgresDB.Endpoint.Address
+  ArtifactsBucketName:
+    Description: S3 bucket for persistent MLflow artifacts
+    Value: !Ref ArtifactsBucket
+  AppEcrUri:
+    Value: !GetAtt AppRepository.RepositoryUri
+  MlflowEcrUri:
+    Value: !GetAtt MlflowRepository.RepositoryUri
+  DbtEcrUri:
+    Value: !GetAtt DbtRepository.RepositoryUri
+  DbMasterSecretArn:
+    Value: !Ref DbMasterSecret
+  AppSecretsArn:
+    Value: !Ref AppSecrets
+  PrivateSubnets:
+    Value: !Sub "${PrivateSubnetA},${PrivateSubnetB}"
+  EcsSecurityGroupId:
+    Value: !Ref ECSSecurityGroup

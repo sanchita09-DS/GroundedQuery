@@ -34,6 +34,7 @@ from ml.config import (
     FEATURES,
     MIN_TEST_ROWS,
     MIN_TRAIN_ROWS,
+    ML_N_JOBS,
     MLFLOW_TRACKING_URI,
     MODEL_NAME,
     NUM_FEATURES,
@@ -82,11 +83,16 @@ def candidates() -> dict[str, tuple[Pipeline, dict[str, Any]]]:
                 RandomForestRegressor(
                     n_estimators=200,
                     max_depth=12,
-                    n_jobs=-1,
+                    n_jobs=ML_N_JOBS,
                     random_state=RANDOM_STATE,
                 ),
             ),
-            {"n_estimators": 200, "max_depth": 12, "random_state": RANDOM_STATE},
+            {
+                "n_estimators": 200,
+                "max_depth": 12,
+                "n_jobs": ML_N_JOBS,
+                "random_state": RANDOM_STATE,
+            },
         ),
         "hist_gradient_boosting": (
             make_pipeline(

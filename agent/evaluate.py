@@ -171,7 +171,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--redteam", action="store_true", help="Run only the attack prompts")
     args = parser.parse_args()
-    report: dict[str, Any] = {"llm_model": llm.OLLAMA_MODEL}
+    model_id = llm.active_model()
+    provider_id = llm.provider_name()
+    report: dict[str, Any] = {"llm_provider": provider_id, "llm_model": model_id}
     if not args.redteam:
         report["accuracy"] = run_accuracy()
     report["redteam"] = run_redteam()
@@ -193,8 +195,9 @@ def main() -> None:
 
         mlflow.set_tracking_uri(os.getenv("MLFLOW_TRACKING_URI", "http://mlflow:5000"))
         mlflow.set_experiment("agent-evaluation")
-        with mlflow.start_run(run_name=llm.OLLAMA_MODEL):
-            mlflow.log_param("llm_model", llm.OLLAMA_MODEL)
+        with mlflow.start_run(run_name=f"{provider_id}:{model_id}"):
+            mlflow.log_param("llm_provider", provider_id)
+            mlflow.log_param("llm_model", model_id)
             if "accuracy" in report:
                 mlflow.log_metric("execution_accuracy", report["accuracy"]["accuracy"])
             mlflow.log_metric(

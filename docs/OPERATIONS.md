@@ -14,36 +14,22 @@ docker compose --profile tools run --rm dbt run
 docker compose --profile tools run --rm dbt test
 ```
 
-On a fresh volume, Postgres runs `docker/postgres-init/01_init.sh` and `02_ops_reader.sh`. They create the `airflow` and `mlflow` metadata databases and schemas, `agent_ro` (read-only on `gold`), and `ops_ro` (read-only on `ops` only). Never grant the agent role access to operational tables or grant the operations role access to market data. If the volume already existed before the ops-reader script was added, apply it idempotently and recreate the agent API:
-
-```bash
-docker compose exec postgres bash /docker-entrypoint-initdb.d/02_ops_reader.sh
-docker compose up -d --force-recreate agent_api
-```
-
-The agent API receives `READONLY_DATABASE_URL` for `agent_ro` and `OPS_READONLY_DATABASE_URL` for `ops_ro` from Compose. Do not set these to the owner credentials. Changing init scripts does not rerun them automatically on an existing volume. `docker compose down -v` resets the local database **and deletes its data**; make a backup first and use that only for a deliberate clean reset.
+The first database startup runs `docker/postgres-init/01_init.sh` once on an empty volume. It creates the `airflow` and `mlflow` metadata databases, medallion/ops schemas, and `agent_ro`. That role is read-only, has a 10-second statement timeout, and receives access only to `gold`. If you changed the init script after the initial launch, `docker compose down -v` resets the local database **and deletes its data**; make a backup first.
 
 ## Start all services and train
 
 ```bash
-docker compose up -d --build model_api agent_api ui
+docker compose up -d --build
 docker compose ps
+# Optional local LLM, one-time model download (several GB)
+docker compose exec ollama ollama pull llama3.2:3b
 
 docker compose run --rm tools python -m ml.train
 docker compose run --rm tools python -m ml.promote
 docker compose run --rm tools python -m ml.predict_batch
 ```
 
-Service URLs: Airflow `:8085` by default (`AIRFLOW_HOST_PORT`); MLflow `:5000`; forecast Swagger `:8001/docs`; grounded agent Swagger `:8002/docs`; Streamlit `:8501`. The Airflow local demo login is `admin` / `admin` and must be changed outside the isolated demo environment. Starting the UI and APIs does not start Airflow; start it only when demonstrating orchestration.
-
-The Ask tab's local LLM is optional. The sample `.env` configures `llama3.2:1b`, a 3 GB container memory cap, one parallel request, and a bounded context. After confirming available memory, optionally run:
-
-```bash
-docker compose stop airflow
-docker compose exec ollama ollama pull llama3.2:1b
-```
-
-The UI and forecasting tab can be tested before pulling a model; the agent API health will report the SQL model as unavailable until the model is pulled. On an 8 GB laptop, stop the Ollama container immediately if the machine becomes unresponsive.
+Service URLs: Airflow `:8085` (host port; set AIRFLOW_HOST_PORT in .env to change); MLflow `:5000`; forecast Swagger `:8001/docs`; grounded agent Swagger `:8002/docs`; Streamlit `:8501`. The Airflow local demo login is `admin` / `admin` and must be changed outside the isolated demo environment.
 
 ## Real API ingestion
 
@@ -83,11 +69,32 @@ For a clean disposable demo database: stop first, then `docker compose down -v`.
 ## Troubleshooting
 
 - **Init schemas absent:** init runs only on an empty volume. Confirm script permissions/logs. Reset `pgdata` only if you accept deleting all stored data.
-- **Port conflict:** set `UI_HOST_PORT=8502` for Streamlit or `AIRFLOW_HOST_PORT=8090` for Airflow in `.env`; set `POSTGRES_EXPOSE_PORT=5433` for host Postgres. Other ports can be changed on the left side of their Compose mappings. Container-to-container Postgres still uses `postgres:5432`.
-- **System health says operations are not configured:** confirm `OPS_READONLY_DATABASE_URL` is set in `agent_api`, apply `02_ops_reader.sh` on an existing volume, and recreate the service. Confirm `ops_ro` can select from `ops` but not from `gold`.
-- **Agent health says database unavailable:** confirm `READONLY_DATABASE_URL` is set in `agent_api` and points to `agent_ro`, then recreate `agent_api`. The `agent_ro` role must be read-only and restricted to `gold`.
+- **Port conflict:** set `POSTGRES_EXPOSE_PORT=5433` (or change the relevant port mapping), then connect from host on that port; containers still use `postgres:5432`.
 - **No model registered/champion missing:** train first, inspect the MLflow UI, and only promote if the holdout/naive-baseline quality gate passes.
-- **Ollama returns model not found:** pull the configured model with `docker compose exec ollama ollama pull "$OLLAMA_MODEL"` (PowerShell: use the model value from `.env`); ensure its tag matches `.env`.
+- **Ollama returns model not found:** pull the configured model with `docker compose exec ollama ollama pull llama3.2:3b`; ensure its tag matches `.env`.
 - **Memory pressure:** do not start the local LLM until core services work; use smaller/better-supported models only after checking local capacity.
 - **Airflow DB/DAG import errors:** inspect `docker compose logs airflow`, verify Postgres health and DAG Python imports, then restart the service.
 - **No real API rows:** validate the API key, network access, resource ID, and rate limits; keep `INGEST_MODE=skip` if credentials are unavailable.
+
+## Existing database: enable the System health page (one-time)
+
+Databases created before the `ops_ro` role existed need it added once (data is kept):
+
+```bash
+docker compose up -d postgres          # recreates the container with the new OPS_RO_PASSWORD variable and /scripts mount
+docker compose exec postgres bash /docker-entrypoint-initdb.d/02_ops_reader.sh
+docker compose up -d agent_api         # picks up READONLY_DATABASE_URL and OPS_READONLY_DATABASE_URL
+```
+
+Pipeline, promotion and drift tables fill as those jobs run (`ml.promote`, `ml.drift`, Airflow DAGs). Until then the page shows empty sections, not "not configured".
+
+## Low-memory Windows laptops (4 GB RAM, no Docker)
+
+1. Use `.venv` (**Python 3.11.9**) rather than any Python 3.14 virtualenv.
+2. Configure `.env` with `LLM_PROVIDER=groq`, your `GROQ_API_KEY`, `POSTGRES_HOST=localhost`, `MLFLOW_TRACKING_URI=http://127.0.0.1:5000`, `AGENT_API_URL=http://127.0.0.1:8002`, `MODEL_API_URL=http://127.0.0.1:8001`, and `LOW_MEMORY_MODE=1`.
+3. Run `.\scripts\setup_local.ps1` to initialize local PostgreSQL schemas/roles (`grounded`, `mlflow`, `agent_ro`, `ops_ro`), load synthetic data, run `dbt seed/run/test`, train/promote the champion model, generate batch forecasts, and check drift.
+4. Run `.\scripts\run_local.ps1` to launch MLflow (`:5000`), Model API (`:8001`), Agent API (`:8002`), and Streamlit (`:8501`) with single-worker, minimal DB pool settings—without Airflow or local Ollama. Stop them with `.\scripts\stop_local.ps1`.
+
+## Low-memory laptops (8 GB, Docker)
+
+Set `OLLAMA_MODEL=llama3.2:1b` (about 1.3 GB) in `.env`, pull it with `docker compose exec ollama ollama pull llama3.2:1b`, and run `docker compose up -d agent_api`. Stop Airflow while demonstrating the agent: `docker compose stop airflow`. If the machine still struggles, switch `LLM_PROVIDER=groq` in `.env` and stop the `ollama` container.

@@ -21,3 +21,11 @@ reports/*.html
 reports/*.json
 reports/*.csv
 !reports/.gitkeep
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Local development artifacts
+/reports/local_logs/
+/groundedquery_handoff_fixes.patch

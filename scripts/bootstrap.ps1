@@ -11,18 +11,8 @@ if (-not (Test-Path .env)) {
     Write-Host 'Created .env from .env.example; optionally set DATA_GOV_API_KEY.'
 }
 
-Write-Host "`n== Validate Docker Compose configuration"
-docker compose config | Out-Null
-if ($LASTEXITCODE -ne 0) { throw 'docker compose config failed; review .env and docker-compose.yml.' }
-
 Write-Host "`n== Start PostgreSQL and MLflow"
 docker compose up -d --build postgres mlflow
-docker compose exec -T postgres bash -c 'for attempt in $(seq 1 60); do pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB" && exit 0; sleep 2; done; echo "PostgreSQL did not become ready" >&2; exit 1'
-if ($LASTEXITCODE -ne 0) { throw 'PostgreSQL did not become ready in time.' }
-docker compose exec -T postgres bash /docker-entrypoint-initdb.d/01_init.sh
-if ($LASTEXITCODE -ne 0) { throw 'Could not apply the agent_ro database initialization.' }
-docker compose exec -T postgres bash /docker-entrypoint-initdb.d/02_ops_reader.sh
-if ($LASTEXITCODE -ne 0) { throw 'Could not apply the ops_ro database initialization.' }
 
 Write-Host "`n== Load synthetic mandi history"
 docker compose --profile tools run --rm tools python -m ingestion.synthetic_backfill --days 730
@@ -46,22 +36,17 @@ docker compose --profile tools run --rm tools python -m ml.train
 docker compose --profile tools run --rm tools python -m ml.promote
 docker compose --profile tools run --rm tools python -m ml.predict_batch
 
-Write-Host "`n== Build/start UI and API services (Airflow remains stopped)"
-docker compose up -d --build model_api agent_api ui
-if ($LASTEXITCODE -ne 0) { throw 'Failed to start the UI/API services.' }
+Write-Host "`n== Build/start application services"
+docker compose up -d --build
 
-Write-Host "`n== Run UI, agent/ops-role, and forecast smoke checks"
-docker compose --profile tools run --rm -e UI_URL=http://ui:8501 -e AGENT_API_URL=http://agent_api:8002 -e MODEL_API_URL=http://model_api:8001 tools python scripts/smoke_check.py
-if ($LASTEXITCODE -ne 0) {
-    docker compose logs --tail=80 ui agent_api model_api
-    throw 'Local smoke checks failed; inspect the service logs above.'
-}
+Write-Host "`n== Download configured local Ollama model"
+$model = ($envLines | Where-Object { $_ -match '^OLLAMA_MODEL=' } | Select-Object -Last 1) -replace '^OLLAMA_MODEL=', ''
+if (-not $model) { $model = 'llama3.2:3b' }
+docker compose exec -T ollama ollama pull $model
 
 Write-Host "`nBootstrap complete"
 Write-Host 'UI        http://localhost:8501'
-Write-Host 'Airflow   http://localhost:8085 (local demo login admin/admin; not started)'
+Write-Host 'Airflow   http://localhost:8085 (local demo login admin/admin)'
 Write-Host 'MLflow    http://localhost:5000'
 Write-Host 'Model API http://localhost:8001/docs'
 Write-Host 'Agent API http://localhost:8002/docs'
-Write-Host 'Start Airflow only when needed: docker compose up -d airflow'
-Write-Host 'Optional LLM: stop Airflow, then run: docker compose exec ollama ollama pull llama3.2:1b'

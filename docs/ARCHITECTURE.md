@@ -1,5 +1,7 @@
 # System architecture
 
+## Local & Low-RAM Architecture
+
 ```mermaid
 flowchart LR
     API[data.gov.in Agmarknet] -->|daily snapshot| ING[Python ingestion]
@@ -8,33 +10,51 @@ flowchart LR
     BR --> DBT[dbt transformations and tests]
     DBT --> SI[(silver)]
     SI --> GO[(gold marts and ML features)]
-    AF[Airflow orchestration] -.schedule/retry.-> ING
+    AF[Airflow orchestration<br/>optional on Docker/Linux] -.schedule/retry.-> ING
     AF -.run/test.-> DBT
     GO --> TR[scikit-learn training]
     TR --> MF[MLflow tracking and registry]
-    MF --> API2[FastAPI model service]
-    API2 --> UI[Streamlit]
-    GO --> AG[Text-to-SQL agent]
-    LLM[Ollama local LLM] --> AG
-    AG -->|read-only SELECT| GO
+    MF --> API2[FastAPI Model API :8001]
+    API2 --> UI[Streamlit UI :8501]
+    GO --> AG[Text-to-SQL Agent API :8002]
+    LLM[Groq Cloud API or local Ollama] --> AG
+    AG -->|read-only SELECT via agent_ro| GO
     AG --> UI
-    GO --> MON[Evidently and realised-error monitoring]
+    GO --> MON[Evidently & realised-error monitoring]
     MON --> AF
     CI[GitHub Actions] --> TR
 ```
 
-Services are loosely coupled through PostgreSQL, HTTP/JSON, and MLflow's registry. Docker Compose supplies a reproducible local runtime. Training and serving read the same dbt-built gold feature table to reduce training/serving skew. The natural-language agent has layered controls: bounded schema context, AST validation, SQL parameterization where applicable, the `agent_ro` database role restricted to `gold`, bounded result sets, answer grounding, audit logs, and red-team tests. The health dashboard uses a separate `ops_ro` role that can read only `ops`; it cannot query `bronze`, `silver`, or `gold`.
+Services are loosely coupled through PostgreSQL, HTTP/JSON, and MLflow's registry. On low-RAM Windows machines (4 GB), PostgreSQL 17 runs natively alongside lightweight FastAPI/Streamlit/MLflow processes while `LLM_PROVIDER=groq` offloads LLM inference from local RAM to Groq Cloud, and Airflow/Ollama are skipped. Docker Compose remains available for full multi-container environments.
 
-Compose starts only services requested by the user plus their dependencies. Start Postgres/dbt/model services first; start Airflow only for orchestration demos. The default Ollama container uses a 3 GB memory cap, one parallel request, and the small `llama3.2:1b` model to reduce pressure on student laptops.
+## AWS Production Architecture
 
-## Service endpoints
+```mermaid
+flowchart LR
+    User[Browser] -->|HTTP/HTTPS| ALB[Application Load Balancer]
+    ALB -->|:8501| UI[ECS Fargate: Streamlit UI]
+    UI -->|Cloud Map :8002 + Bearer Token| Agent[ECS Fargate: Agent API]
+    UI -->|Cloud Map :8001| Model[ECS Fargate: Model API]
+    Agent -->|HTTPS via NAT| Groq[Groq Cloud LLM]
+    Agent -->|agent_ro / ops_ro| RDS[(Private RDS PostgreSQL 16)]
+    Model -->|gq| RDS
+    Model -->|Cloud Map :5000| MLflow[ECS Fargate: MLflow]
+    MLflow -->|mlflow DB| RDS
+    MLflow -->|Artifacts| S3[(Encrypted S3 Bucket)]
+    SM[AWS Secrets Manager] -.-> Agent
+    SM -.-> Model
+    SM -.-> MLflow
+    SM -.-> UI
+```
 
-| Service | Local URL |
-|---|---|
-| Airflow | http://localhost:8085 by default; set `AIRFLOW_HOST_PORT` to change it (local demo credentials: admin/admin) |
-| MLflow | http://localhost:5000 |
-| Forecast API | http://localhost:8001/docs |
-| Grounded agent API | http://localhost:8002/docs |
-| Streamlit | http://localhost:8501 |
-| Ollama | http://localhost:11434 |
-| PostgreSQL | localhost:5432 |
+## Service endpoints (Local)
+
+| Service | Local URL | Notes |
+|---|---|---|
+| Streamlit UI | http://127.0.0.1:8501 | Ask data, forecasts, and system health |
+| Model API | http://127.0.0.1:8001/docs | Champion model forecast serving |
+| Agent API | http://127.0.0.1:8002/docs | Governed Text-to-SQL & audit endpoints |
+| MLflow | http://127.0.0.1:5000 | Experiment tracking & Model Registry |
+| PostgreSQL | localhost:5432 | `grounded` (bronze/silver/gold/ops) & `mlflow` |
+| Airflow (Docker/Linux only) | http://localhost:8085 | Optional orchestration (skipped in 4 GB low-RAM mode) |
+| Ollama (optional local LLM) | http://localhost:11434 | Optional local fallback when `LLM_PROVIDER=ollama` |

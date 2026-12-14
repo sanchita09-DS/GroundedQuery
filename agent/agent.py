@@ -132,6 +132,8 @@ def _audit(question: str, result: AgentResult) -> None:
             "attempts": result.attempts,
             "grounded_check_passed": result.grounded_check_passed,
             "latency_ms": result.latency_ms,
+            "llm_provider": llm.provider_name(),
+            "llm_model": llm.active_model(),
             "detail": result.detail[:240],
         }
     )
@@ -178,12 +180,15 @@ def answer_question(question: str, max_attempts: int = MAX_ATTEMPTS) -> AgentRes
         result.attempts = attempt
         try:
             candidate = llm.chat(messages)
-        except Exception:
+        except llm.ModelUnavailable as exc:
             result.status = "error"
-            result.detail = (
-                "Local SQL model is unavailable. Check the Ollama service and configured model."
-            )
-            result.answer = "I could not create a query because the local model is unavailable."
+            result.detail = str(exc)
+            result.answer = f"I could not create a query because the configured {llm.provider_name()} model is unavailable."
+            break
+        except Exception as exc:
+            result.status = "error"
+            result.detail = f"SQL model ({llm.provider_name()}) failed ({type(exc).__name__})."
+            result.answer = f"I could not create a query because the configured {llm.provider_name()} model is unavailable."
             break
 
         verdict = validate(candidate, tables)

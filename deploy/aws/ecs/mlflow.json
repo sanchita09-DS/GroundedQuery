@@ -1,0 +1,41 @@
+{
+  "family": "groundedquery-prod-mlflow",
+  "networkMode": "awsvpc",
+  "requiresCompatibilities": ["FARGATE"],
+  "cpu": "512",
+  "memory": "1024",
+  "executionRoleArn": "arn:aws:iam::<ACCOUNT_ID>:role/groundedquery-ecs-execution-role",
+  "taskRoleArn": "arn:aws:iam::<ACCOUNT_ID>:role/groundedquery-ml-artifact-task-role",
+  "containerDefinitions": [
+    {
+      "name": "mlflow",
+      "image": "<ACCOUNT_ID>.dkr.ecr.<REGION>.amazonaws.com/groundedquery-mlflow:latest",
+      "essential": true,
+      "portMappings": [{"containerPort": 5000, "protocol": "tcp"}],
+      "environment": [
+        {"name": "POSTGRES_HOST", "value": "<RDS_PRIVATE_ENDPOINT>"},
+        {"name": "POSTGRES_PORT", "value": "5432"},
+        {"name": "POSTGRES_USER", "value": "gq"},
+        {"name": "MLFLOW_ARTIFACTS_DESTINATION", "value": "s3://<ARTIFACTS_BUCKET>/mlflow-artifacts"}
+      ],
+      "secrets": [
+        {"name": "POSTGRES_PASSWORD", "valueFrom": "arn:aws:secretsmanager:<REGION>:<ACCOUNT_ID>:secret:groundedquery/prod/db-master:password::"}
+      ],
+      "healthCheck": {
+        "command": ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/health', timeout=3)\" || exit 1"],
+        "interval": 30,
+        "timeout": 5,
+        "retries": 3,
+        "startPeriod": 30
+      },
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ecs/groundedquery-prod/mlflow",
+          "awslogs-region": "<REGION>",
+          "awslogs-stream-prefix": "mlflow"
+        }
+      }
+    }
+  ]
+}

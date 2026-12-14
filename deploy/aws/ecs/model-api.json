@@ -1,0 +1,44 @@
+{
+  "family": "groundedquery-prod-model-api",
+  "networkMode": "awsvpc",
+  "requiresCompatibilities": ["FARGATE"],
+  "cpu": "512",
+  "memory": "1024",
+  "executionRoleArn": "arn:aws:iam::<ACCOUNT_ID>:role/groundedquery-ecs-execution-role",
+  "taskRoleArn": "arn:aws:iam::<ACCOUNT_ID>:role/groundedquery-ml-artifact-task-role",
+  "containerDefinitions": [
+    {
+      "name": "model-api",
+      "image": "<ACCOUNT_ID>.dkr.ecr.<REGION>.amazonaws.com/groundedquery-app:latest",
+      "essential": true,
+      "command": ["uvicorn", "serving.app:app", "--host", "0.0.0.0", "--port", "8001"],
+      "portMappings": [{"containerPort": 8001, "protocol": "tcp"}],
+      "environment": [
+        {"name": "POSTGRES_HOST", "value": "<RDS_PRIVATE_ENDPOINT>"},
+        {"name": "POSTGRES_PORT", "value": "5432"},
+        {"name": "POSTGRES_DB", "value": "grounded"},
+        {"name": "POSTGRES_USER", "value": "gq"},
+        {"name": "MLFLOW_TRACKING_URI", "value": "http://mlflow.groundedquery.local:5000"},
+        {"name": "MODEL_NAME", "value": "mandi-price-forecaster"}
+      ],
+      "secrets": [
+        {"name": "POSTGRES_PASSWORD", "valueFrom": "arn:aws:secretsmanager:<REGION>:<ACCOUNT_ID>:secret:groundedquery/prod/db-master:password::"}
+      ],
+      "healthCheck": {
+        "command": ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=3)\" || exit 1"],
+        "interval": 30,
+        "timeout": 5,
+        "retries": 3,
+        "startPeriod": 20
+      },
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ecs/groundedquery-prod/model-api",
+          "awslogs-region": "<REGION>",
+          "awslogs-stream-prefix": "model-api"
+        }
+      }
+    }
+  ]
+}

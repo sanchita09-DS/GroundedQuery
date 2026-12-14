@@ -9,8 +9,12 @@ import pandas as pd
 import requests
 import streamlit as st
 
-AGENT_API = os.getenv("AGENT_API_URL", "http://localhost:8002").rstrip("/")
-MODEL_API = os.getenv("MODEL_API_URL", "http://localhost:8001").rstrip("/")
+from common.env import load_dotenv
+
+load_dotenv()
+
+AGENT_API = os.getenv("AGENT_API_URL", "http://127.0.0.1:8002").rstrip("/")
+MODEL_API = os.getenv("MODEL_API_URL", "http://127.0.0.1:8001").rstrip("/")
 AGENT_API_TOKEN = os.getenv("AGENT_API_TOKEN", "")
 
 st.set_page_config(
@@ -142,9 +146,48 @@ with tab_ask:
                 st.markdown(f"### {_status_icon(status)} {status.replace('_', ' ').title()}")
                 st.write(result.get("answer") or "No answer was returned.")
                 metrics = st.columns(3)
-                metrics[0].metric("SQL attempts", result.get("attempts", 0))
-                metrics[1].metric("Rows returned", len(result.get("rows") or []))
-                metrics[2].metric("Latency", f"{result.get('latency_ms', 0)} ms")
+
+                with metrics[0]:
+                    st.markdown(
+                        f"""
+                        <div style="background-color:#262730; padding:18px;
+                                    border-radius:10px; border:1px solid #444;">
+                            <p style="color:#B0B0B0; margin:0;">SQL attempts</p>
+                            <h2 style="color:#FFFFFF; margin:8px 0 0 0;">
+                                {result.get("attempts", 0)}
+                            </h2>
+                        </div>
+                        """,
+                        unsafe_allow_html=True,
+                    )
+
+                with metrics[1]:
+                    st.markdown(
+                        f"""
+                        <div style="background-color:#262730; padding:18px;
+                                    border-radius:10px; border:1px solid #444;">
+                            <p style="color:#B0B0B0; margin:0;">Rows returned</p>
+                            <h2 style="color:#FFFFFF; margin:8px 0 0 0;">
+                                {len(result.get("rows") or [])}
+                            </h2>
+                        </div>
+                        """,
+                        unsafe_allow_html=True,
+                    )
+
+                with metrics[2]:
+                    st.markdown(
+                        f"""
+                        <div style="background-color:#262730; padding:18px;
+                                    border-radius:10px; border:1px solid #444;">
+                            <p style="color:#B0B0B0; margin:0;">Latency</p>
+                            <h2 style="color:#FFFFFF; margin:8px 0 0 0;">
+                                {result.get("latency_ms", 0)} ms
+                            </h2>
+                        </div>
+                        """,
+                        unsafe_allow_html=True,
+                    )
                 if result.get("grounded_check_passed") is False:
                     st.info(
                         "The model wording was not fully grounded, so the answer was rendered directly from returned rows."

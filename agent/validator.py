@@ -135,9 +135,10 @@ def validate(sql: str, allowed_tables: Iterable[str]) -> Verdict:
     if len(list(tree.find_all(exp.CTE))) > MAX_CTES:
         return _fail("query has too many common table expressions")
     if any(
-        isinstance(node, exp.DDL | exp.DML | exp.Command | exp.Into | exp.Lock) for node in nodes
+        isinstance(node, exp.DDL | exp.DML | exp.Command | exp.Into | exp.Lock | exp.Fetch)
+        for node in nodes
     ):
-        return _fail("write, DDL, INTO, and locking clauses are not allowed")
+        return _fail("write, DDL, INTO, locking, and FETCH clauses are not allowed")
 
     cte_names = set()
     for cte in tree.find_all(exp.CTE):
@@ -175,10 +176,16 @@ def validate(sql: str, allowed_tables: Iterable[str]) -> Verdict:
     if any(node.__class__.__name__ in blocked_system_expressions for node in nodes):
         return _fail("database identity and catalog expressions are not allowed")
     for node in tree.find_all(exp.Func):
+        # Logical operators are not SQL function calls.
+        if isinstance(node, (exp.And, exp.Or, exp.Not)):
+            continue
+
         function_name = (getattr(node, "name", "") or node.sql_name() or "").casefold()
         function_name = function_name.rsplit(".", 1)[-1]
+
         if function_name in BLOCKED_FUNCTIONS:
             return _fail(f"function '{function_name}' is forbidden")
+
         if function_name and function_name not in SAFE_FUNCTIONS:
             return _fail(f"function '{function_name}' is not approved")
 

@@ -1,0 +1,47 @@
+{
+  "family": "groundedquery-prod-agent-api",
+  "networkMode": "awsvpc",
+  "requiresCompatibilities": ["FARGATE"],
+  "cpu": "512",
+  "memory": "1024",
+  "executionRoleArn": "arn:aws:iam::<ACCOUNT_ID>:role/groundedquery-ecs-execution-role",
+  "taskRoleArn": "arn:aws:iam::<ACCOUNT_ID>:role/groundedquery-web-agent-task-role",
+  "containerDefinitions": [
+    {
+      "name": "agent-api",
+      "image": "<ACCOUNT_ID>.dkr.ecr.<REGION>.amazonaws.com/groundedquery-app:latest",
+      "essential": true,
+      "command": ["uvicorn", "agent.app:app", "--host", "0.0.0.0", "--port", "8002"],
+      "portMappings": [{"containerPort": 8002, "protocol": "tcp"}],
+      "environment": [
+        {"name": "POSTGRES_HOST", "value": "<RDS_PRIVATE_ENDPOINT>"},
+        {"name": "POSTGRES_PORT", "value": "5432"},
+        {"name": "POSTGRES_DB", "value": "grounded"},
+        {"name": "LLM_PROVIDER", "value": "groq"},
+        {"name": "GROQ_MODEL", "value": "llama-3.3-70b-versatile"},
+        {"name": "MLFLOW_TRACKING_URI", "value": "http://mlflow.groundedquery.local:5000"}
+      ],
+      "secrets": [
+        {"name": "GROQ_API_KEY", "valueFrom": "arn:aws:secretsmanager:<REGION>:<ACCOUNT_ID>:secret:groundedquery/prod/app-secrets:GROQ_API_KEY::"},
+        {"name": "AGENT_API_TOKEN", "valueFrom": "arn:aws:secretsmanager:<REGION>:<ACCOUNT_ID>:secret:groundedquery/prod/app-secrets:AGENT_API_TOKEN::"},
+        {"name": "AGENT_RO_PASSWORD", "valueFrom": "arn:aws:secretsmanager:<REGION>:<ACCOUNT_ID>:secret:groundedquery/prod/app-secrets:AGENT_RO_PASSWORD::"},
+        {"name": "OPS_READONLY_DATABASE_URL", "valueFrom": "arn:aws:secretsmanager:<REGION>:<ACCOUNT_ID>:secret:groundedquery/prod/app-secrets:OPS_READONLY_DATABASE_URL::"}
+      ],
+      "healthCheck": {
+        "command": ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/health', timeout=3)\" || exit 1"],
+        "interval": 30,
+        "timeout": 5,
+        "retries": 3,
+        "startPeriod": 20
+      },
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ecs/groundedquery-prod/agent-api",
+          "awslogs-region": "<REGION>",
+          "awslogs-stream-prefix": "agent-api"
+        }
+      }
+    }
+  ]
+}

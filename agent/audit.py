@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import tempfile
 import threading
 from datetime import UTC, datetime
 from pathlib import Path
@@ -13,13 +14,18 @@ from typing import Any
 _LOCK = threading.Lock()
 
 
+def _default_audit_path() -> Path:
+    return Path(tempfile.gettempdir()) / "groundedquery" / "agent-audit.jsonl"
+
+
 def digest(value: str) -> str:
     return hashlib.sha256((value or "").encode("utf-8", errors="replace")).hexdigest()
 
 
 def write_event(event: dict[str, Any]) -> None:
     """Append one event. Raw question text, result rows, and credentials are never recorded."""
-    path = Path(os.getenv("AGENT_AUDIT_LOG", "/tmp/groundedquery/agent-audit.jsonl"))
+    configured = os.getenv("AGENT_AUDIT_LOG", "").strip()
+    path = Path(configured) if configured else _default_audit_path()
     record = {"timestamp": datetime.now(UTC).isoformat(), **event}
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -35,7 +41,8 @@ def write_event(event: dict[str, Any]) -> None:
 
 
 def recent_events(limit: int = 20) -> list[dict[str, Any]]:
-    path = Path(os.getenv("AGENT_AUDIT_LOG", "/tmp/groundedquery/agent-audit.jsonl"))
+    configured = os.getenv("AGENT_AUDIT_LOG", "").strip()
+    path = Path(configured) if configured else _default_audit_path()
     if not path.is_file():
         return []
     try:

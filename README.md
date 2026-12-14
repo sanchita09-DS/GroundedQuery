@@ -1,145 +1,199 @@
-# GroundedQuery + MLOps
+﻿# GroundedQuery â€” End-to-End MLOps, Price Forecasting & Governed Text-to-SQL Platform
 
-A local, end-to-end data engineering and MLOps demonstration: an Agmarknet mandi-price medallion lakehouse, weekly price forecasting, a model lifecycle with quality gates and monitoring, and a grounded natural-language-to-SQL assistant.
+An end-to-end Data Engineering, MLOps, and Cloud-LLM Text-to-SQL analytics platform for Indian agricultural market (**mandi**) prices. It pairs a medallion PostgreSQL + dbt lakehouse with leakage-safe scikit-learn weekly price forecasting, MLflow model lifecycle governance, drift monitoring, a security-hardened natural-language-to-SQL agent (Groq Cloud API or optional local Ollama), a Streamlit UI, and production AWS ECS Fargate deployment templates.
 
-**Student project:** Sanchita S R · USN 1AT24CD067 · B.E. CSE (Data Science)  
-**Course:** Data Engineering & MLOps (BDEMH515A), Semester V, Atria Institute of Technology (VTU)
+**Student project:** Sanchita S R Â· USN `1AT24CD067` Â· B.E. CSE (Data Science)
+**Course:** Data Engineering & MLOps (`BDEMH515A`), Semester V, Atria Institute of Technology (VTU)
 
-> **Dataset transparency:** data.gov.in exposes the current daily mandi-price resource; it does not provide two years of history through this endpoint. The project therefore starts with a labelled synthetic history (`_source='synthetic'`) and can append daily real snapshots after a free API key is configured. Treat model metrics as engineering-demo results, not as validated market advice. Replace the sample results/placeholders in the report with actual measurements from your run.
+> **Dataset transparency:** `data.gov.in` exposes current daily mandi snapshots rather than multi-year historical series. GroundedQuery starts with a deterministic, labelled synthetic backfill (`_source='synthetic'`) and supports appending real daily snapshots when a `DATA_GOV_API_KEY` is configured. All model outputs are advisory engineering demonstrations, not trading advice.
 
-## What the project contains
+---
 
-- **Data engineering:** append-only raw `bronze.mandi_prices_raw`, typed/cleaned silver models, tested gold marts and a leakage-aware weekly feature table; PostgreSQL 16, dbt Core, Python ingestion.
-- **Orchestration:** Airflow daily ingestion/transform/forecast DAG and monitoring/retraining DAG, with retries and operational logs.
-- **MLOps:** three scikit-learn regressors, chronological holdout evaluation, MLflow tracking and registry, candidate/champion aliases, an explicit promotion gate, batch forecasts, FastAPI online prediction, drift and delayed ground-truth monitoring.
-- **Grounded analytics agent:** local Ollama LLM, schema/value grounding, parsed SQL validation, a database-enforced read-only role with access to `gold` only, bounded execution, answer checks, audit log, evaluation and red-team harness.
-- **Delivery:** Streamlit ask/forecast/health UI, Docker Compose, pytest, Ruff, GitHub Actions, architecture, governance, risk, report and assignment drafts.
+## 1. Project Overview
 
-See [the architecture](docs/ARCHITECTURE.md), [operations guide](docs/OPERATIONS.md), [risk register](docs/RISK_REGISTER.md), [governance](docs/GOVERNANCE.md), [report template](docs/REPORT_TEMPLATE.md), and [assignment drafts](docs/ASSIGNMENTS.md).
+GroundedQuery solves two practical problems on curated market-price data:
+1. **Weekly Price Forecasting (MLOps):** Forecast next week's average modal price (`â‚¹/quintal`) per state and commodity while preventing training-serving skew, tracking experiments in MLflow, gating promotion against a naive persistence baseline, and monitoring feature/accuracy drift.
+2. **Governed Analytics Q&A (Text-to-SQL Agent):** Let non-technical users ask plain-English questions while enforcing strict SQL securityâ€”no destructive queries, no unauthorized schema access, and no hallucinated numbers.
 
-## Prerequisites
+---
 
-Docker Engine with the Compose plugin, Git, and a terminal. The UI/API and database pipeline can run without downloading a local LLM. Ollama is optional for the Ask tab and can consume several GB of RAM; the sample configuration uses a small 1B model and limits its container memory. On an 8 GB laptop, leave Airflow stopped while testing Ollama. A `data.gov.in` API key is optional; synthetic data is enough to demonstrate the pipeline.
+## 2. Architecture
 
-## Quick start
-
-Run commands from the repository root. In PowerShell, use `Copy-Item .env.example .env` instead of `cp`.
-
-```bash
-cp .env.example .env
-# Local demo only: use simple alphanumeric passwords in .env because Compose builds database URLs.
-# Keep INGEST_MODE=skip until a data.gov.in key is configured.
-docker compose config
-docker compose up -d --build postgres mlflow
-# Wait until PostgreSQL is healthy; first startup creates the schemas and read-only roles.
-docker compose ps
-
-docker compose --profile tools run --rm tools python -m ingestion.synthetic_backfill --days 730
-docker compose --profile tools run --rm dbt seed
-docker compose --profile tools run --rm dbt run
-docker compose --profile tools run --rm dbt test
-
-docker compose --profile tools run --rm tools python -m ml.train
-docker compose --profile tools run --rm tools python -m ml.promote
-docker compose --profile tools run --rm tools python -m ml.predict_batch
-
-# Start only the UI and the services it needs; this does not start Airflow.
-docker compose up -d --build model_api agent_api ui
-docker compose --profile tools run --rm \
-  -e UI_URL=http://ui:8501 \
-  -e AGENT_API_URL=http://agent_api:8002 \
-  -e MODEL_API_URL=http://model_api:8001 \
-  tools python scripts/smoke_check.py
+```mermaid
+flowchart LR
+    API[data.gov.in / Synthetic Backfill] --> ING[Python Ingestion]
+    ING --> BR[(PostgreSQL bronze)]
+    BR --> DBT[dbt Core Transformations & Tests]
+    DBT --> SI[(PostgreSQL silver)]
+    SI --> GO[(PostgreSQL gold & ML features)]
+    GO --> TR[ml.train: Ridge / RF / HistGB]
+    TR --> MF[MLflow Tracking & Registry]
+    MF -->|champion alias| MAPI[FastAPI Model API :8001]
+    GO --> MAPI
+    GO -->|agent_ro SELECT only| AAPI[FastAPI Agent API :8002]
+    LLM[Groq Cloud API / Ollama] <--> AAPI
+    MAPI --> UI[Streamlit Dashboard :8501]
+    AAPI --> UI
+    GO --> DRIFT[ml.drift: Evidently + Realised MAE]
 ```
 
-Open the UI at <http://localhost:8501>. The forecast tab is ready after training and promotion. The agent health should show `database: ok`; it will show the local SQL model as unavailable until you optionally pull the model configured in `.env`. MLflow is at <http://localhost:5000>, the prediction API at <http://localhost:8001/docs>, and the agent API at <http://localhost:8002/docs>. These credentials and passwords are for an isolated local demo only—not for a public deployment.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for both the local architecture and AWS production diagram.
 
-If port 8501 is already occupied, set `UI_HOST_PORT=8502` in `.env`, recreate the UI with `docker compose up -d --force-recreate ui`, and open <http://localhost:8502>.
+---
 
-The smoke-check script verifies that Streamlit answers, the agent reaches PostgreSQL, the `ops_ro` queries work, and the forecast API returns an actual forecast. Run it after initial setup and after changing services; all four lines must print `PASS`.
+## 3. Technology Stack
 
-If this is an existing Postgres volume created before the ops-reader change, apply the idempotent role script once, then recreate the agent API:
+| Layer | Technology |
+|---|---|
+| Storage / Warehouse | PostgreSQL 16/17 (`bronze`, `silver`, `gold`, `ops`, `mlflow`) |
+| Ingestion | Python (`requests`, `pandas`, `sqlalchemy`, `psycopg2-binary`) |
+| Transformations & Data Quality | dbt Core (`dbt-core`, `dbt-postgres`), `seeds/state_aliases.csv`, custom SQL tests |
+| ML & Experiment Tracking | `scikit-learn` (Ridge, RandomForest, HistGradientBoosting), MLflow 2.14 Registry |
+| Drift & Delayed Feedback | Evidently 0.4 (`wasserstein`) + SciPy fallback + `ops.predictions_log` MAE join |
+| Serving & APIs | FastAPI + Uvicorn (`serving/app.py` on `:8001`, `agent/app.py` on `:8002`) |
+| LLM Providers | Groq Cloud OpenAI-compatible API (low-RAM default) or optional local Ollama |
+| SQL Guardrails | `sqlglot` PostgreSQL AST parser + `agent_ro` database role + numeric grounding check |
+| Frontend | Streamlit (`ui/streamlit_app.py` on `:8501`) |
+| Orchestration (Docker/Linux) | Apache Airflow (`airflow/dags/pipeline_dag.py`, `retrain_dag.py`) |
+| Quality & CI | `pytest`, `ruff`, GitHub Actions (`.github/workflows/ci.yml`) |
+| Cloud Deployment | AWS ECR, ECS Fargate, private RDS PostgreSQL, S3, Secrets Manager, CloudWatch, ALB |
 
-```bash
-docker compose exec postgres bash /docker-entrypoint-initdb.d/02_ops_reader.sh
-docker compose up -d --force-recreate agent_api
-```
+---
 
-### Optional local LLM and Airflow
+## 4. Data Pipeline & MLOps Component Explanations
 
-When enough memory is available, download the small configured Ollama model. On an 8 GB machine, stop Airflow first and stop Ollama immediately if the system becomes unresponsive.
+### Medallion Data Pipeline
+1. **Ingestion (`ingestion/synthetic_backfill.py`, `ingestion/fetch_agmarknet.py`, `ingestion/bronze.py`):** Appends raw text rows into `bronze.mandi_prices_raw` tagged with `_source`, `_batch_id`, and `_ingested_at`.
+2. **Silver (`dbt_project/models/silver/silver_mandi_prices.sql`):** Cleans date formats, trims/parses numeric prices, maps dirty state spellings (`KARNATAKA`, `Tamilnadu`) via `state_aliases.csv`, and deduplicates per `(arrival_date, state, market, commodity, variety, grade)`.
+3. **Gold Marts (`dbt_project/models/gold/`):**
+   - `gold_monthly_prices`: Monthly averages, MoM % change, and `is_complete_month`.
+   - `gold_weekly_prices`: Monday-start weekly averages and `is_complete_week`.
+   - `gold_price_movers`: Ranked risers and fallers for the latest complete month.
+   - `gold_ml_features`: Continuous weekly spine with lags (`price_lag1..4`), rolling stats (`roll4_mean`, `roll4_std`), `pct_change_1w`, calendar features, and `target_next_week`.
 
-```bash
-docker compose stop airflow
-docker compose exec ollama ollama pull llama3.2:1b
-```
+### MLOps Component Summary
+- **Training (`ml/train.py`):** Uses `temporal_split()` (chronological holdout, zero shuffling) on `gold.gold_ml_features`. Trains Ridge, Random Forest, and HistGradientBoosting; logs params, metrics, input signatures, reference features, Git SHA, and SHA-256 data fingerprint to MLflow; tags the lowest-MAE model as `@candidate`.
+- **Quality Gate & Promotion (`ml/promote.py`):** Evaluates `@candidate` on the recent holdout. Promotes to `@champion` **only** if it beats the naive persistence baseline (`price_t`), stays below `MAX_MAPE` (`0.20`), and beats or equals the current `@champion`. Records every decision in `ops.model_promotion_log`.
+- **Batch & Online Serving (`ml/predict_batch.py`, `serving/app.py`):** Both consume the `@champion` model and shared `prepare_X()` contract from `gold.gold_ml_features`â€”eliminating training-serving skew. Batch predictions update `gold.price_forecasts` and append to `ops.predictions_log`.
+- **Drift & Delayed Ground Truth (`ml/drift.py`):** Compares recent features against the MLflow training reference artifact via Wasserstein distance, and joins `ops.predictions_log` against realised complete weekly prices in `gold.gold_weekly_prices` to compute realised MAE.
 
-Start Airflow only when you want to demonstrate orchestration. It is exposed on host port 8085 by default; change `AIRFLOW_HOST_PORT` in `.env` if that port is occupied.
+---
 
-```bash
-docker compose up -d --build airflow
-```
-
-Airflow is at <http://localhost:8085> (local demo login `admin` / `admin`).
-
-### Configure real daily ingestion (optional)
-
-Register at <https://data.gov.in>, add the key to `.env` as `DATA_GOV_API_KEY`, and set `INGEST_MODE=api`. The default resource ID is the Agmarknet daily-price resource. Test manually:
-
-```bash
-docker compose --profile tools run --rm tools python -m ingestion.fetch_agmarknet --max 500
-```
-
-Use `INGEST_MODE=skip` when no API key is available. Do not commit `.env`; it is ignored by Git. Real historical prices can later be loaded into the raw bronze format.
-
-## Development and checks
-
-```bash
-python -m pip install -r requirements.txt -r requirements-dbt.txt
-pytest
-ruff check .
-ruff format --check .
-```
-
-Local Python commands need a reachable PostgreSQL, and you may need `POSTGRES_HOST=localhost` in your shell. The DB-independent tests should run without Docker; integration tests require their corresponding services. The GitHub Actions workflow runs lint/tests and includes data/model quality checks where its dependencies are available.
-
-To inspect transformations and lineage:
-
-```bash
-docker compose --profile tools run --rm dbt docs generate
-docker compose --profile tools run --rm dbt docs serve --host 0.0.0.0 --port 8081
-```
-
-## Fresh-clone acceptance checklist
-
-1. Copy `.env.example` to `.env`; do not commit it.
-2. `docker compose config` succeeds.
-3. `docker compose up -d --build postgres mlflow` reaches healthy Postgres and creates `bronze`, `silver`, `gold`, and `ops` schemas.
-4. Load synthetic history; run `dbt seed`, `dbt run`, and `dbt test` successfully.
-5. Train all candidate estimators and view their parameters/metrics/artifacts in MLflow.
-6. Quality gate records a promotion decision; batch predictions are written to the forecast table and prediction log.
-7. Model API health/predict endpoints respond; drift check and simulated-shock/retrain loop are demonstrable.
-8. Agent validator tests block write statements and access outside allowed gold tables; UI has ask, forecast, and health views.
-9. `pytest`, `ruff check .`, and CI are green. Save screenshots and real measured outputs in your final academic report.
-
-## Repository map
+## 5. Text-to-SQL Agent Workflow & SQL Security
 
 ```text
-docker-compose.yml       all local services
-docker/                  app, MLflow, Airflow, dbt images; PostgreSQL init
-common/                  shared owner/read-only DB engines and ops audit tables
-ingestion/               raw append-only loader, API fetcher, synthetic backfill
-dbt_project/             typed/cleaned silver and marts/features in gold
-airflow/dags/            daily pipeline and monitoring/retraining
-ml/                      training, promotion, batch predictions, drift
-serving/                 FastAPI forecast service
-agent/                   schema grounding, SQL guardrails, LLM and API
-ui/                      Streamlit front end
-tests/                   unit and integration tests
-.github/workflows/       continuous integration
-docs/                     architecture, runbook, governance, academic handoff
+Question -> Schema & Live Value Grounding -> LLM (Groq/Ollama) -> sqlglot AST Validator
+         -> Read-Only DB Execution (agent_ro, gold-only, 10s timeout, LIMIT 200)
+         -> LLM Answer Draft -> Numeric Grounding Check -> Verified Answer + JSONL Audit Log
 ```
 
-## Limitations and responsible use
+### Multi-Layer SQL Security Controls
+1. **Curated Allowlist (`agent/schema_context.py`):** Only 4 tables (`gold_monthly_prices`, `gold_weekly_prices`, `gold_price_movers`, `price_forecasts`) are exposed. `bronze`, `silver`, `ops`, `pg_catalog`, and `gold_ml_features` are excluded.
+2. **AST Validation (`agent/validator.py`):** Uses `sqlglot` (`read="postgres"`) to allow exactly one `SELECT` / `UNION` / `INTERSECT` / `EXCEPT` statement; rejects DDL/DML/locking/`INTO`/`FETCH`, non-`gold` schemas, catalog references, system expressions (`current_user`, `current_database`), and unapproved functions (`pg_sleep`, `pg_read_file`, `dblink`, etc.); qualifies tables with `gold.` and clamps `LIMIT` to `200`.
+3. **Database Role Isolation (`scripts/init_db.py`, `docker/postgres-init/01_init.sh`):** Executes as `agent_ro`, which has `SELECT` **only** on `gold`, `default_transaction_read_only = on`, and `statement_timeout = '10s'`.
+4. **Transaction & Timeout Defense (`agent/db.py`):** Explicitly runs `SET TRANSACTION READ ONLY` and `SET LOCAL statement_timeout = '10000ms'` per query.
+5. **Answer Number Grounding (`agent/agent.py`):** `numbers_grounded()` verifies every number in the final answer exists in the question or SQL result rows; otherwise a deterministic row summary is returned.
+6. **Audit & Auth (`agent/audit.py`, `agent/app.py`):** Logs SHA-256 hashes of questions/SQL and outcomes (never raw secrets or full rows) to JSONL, and enforces Bearer token authentication when `AGENT_API_TOKEN` is set.
 
-This project is educational. Forecasts are advisory only; synthetic history is not a substitute for market data. The free local LLM has limited capacity and must not be trusted with SQL execution. Defense in depth is required and implemented at the parser, API and database-role layers. No personal data is intended to be collected. Do not expose these demo services to the public internet without authentication, TLS, secret management, access control, rate limits, and security review.
+---
+
+## 6. Local Setup on Windows (Low-RAM 4 GB Mode â€” No Docker Required)
+
+> **Important:** `pyproject.toml` requires **Python 3.11** (`>=3.11,<3.12`). On this machine, use `.venv` (Python 3.11.9). Do not use `.venv-1` if it points to Python 3.14.
+
+### Prerequisites
+- Python **3.11.9** (`.venv`)
+- PostgreSQL **16 or 17** running locally on `localhost:5432`
+- Free **Groq API Key** from <https://console.groq.com> (avoids running multi-GB local Ollama models on 4 GB RAM)
+
+### Configure Groq in `.env`
+Copy `.env.example` to `.env` (never commit `.env`) and set:
+
+```env
+LLM_PROVIDER=groq
+GROQ_API_KEY=your_groq_api_key_here
+GROQ_MODEL=llama-3.3-70b-versatile
+POSTGRES_HOST=localhost
+MLFLOW_TRACKING_URI=http://127.0.0.1:5000
+AGENT_API_URL=http://127.0.0.1:8002
+MODEL_API_URL=http://127.0.0.1:8001
+LOW_MEMORY_MODE=1
+```
+
+*(To use a local Ollama model on a higher-RAM machine instead, set `LLM_PROVIDER=ollama`, `OLLAMA_URL=http://localhost:11434`, and `OLLAMA_MODEL=llama3.2:3b`.)*
+
+### Bootstrap & Run Locally (PowerShell)
+
+```powershell
+# 1. Initialize DB schemas/roles, load synthetic history, run dbt, train & promote champion model
+.\scripts\setup_local.ps1
+
+# 2. Start MLflow (:5000), Model API (:8001), Agent API (:8002), and Streamlit UI (:8501)
+.\scripts\run_local.ps1
+
+# 3. Stop all local services when done
+.\scripts\stop_local.ps1
+```
+
+Airflow is intentionally skipped in Windows low-RAM mode because `apache-airflow` does not run natively on Windows and is unnecessary for local API/UI demonstrations. Full Docker Compose support remains available via `docker-compose.yml` and `scripts/bootstrap.ps1`.
+
+---
+
+## 7. API Endpoints
+
+| Service | Method & Path | Purpose |
+|---|---|---|
+| Agent API (`:8002`) | `GET /health` | Database & LLM provider (`groq`/`ollama`) connectivity |
+| Agent API (`:8002`) | `POST /ask` | Grounded Text-to-SQL query (`{"question": "..."}`) |
+| Agent API (`:8002`) | `GET /audit?limit=20` | Recent sanitized JSONL audit events |
+| Agent API (`:8002`) | `GET /operations` | Pipeline, promotion, and drift snapshot via `ops_ro` |
+| Model API (`:8001`) | `GET /health` | Model readiness and loaded champion version |
+| Model API (`:8001`) | `GET /model-info` | Active MLflow registry champion metadata |
+| Model API (`:8001`) | `POST /predict` | Next-week forecast (`{"state": "...", "commodity": "..."}`) |
+| Model API (`:8001`) | `POST /reload` | Reload `@champion` model from MLflow without restart |
+
+---
+
+## 8. Testing & Quality Checks
+
+```powershell
+# Activate or call Python 3.11 venv directly
+.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe -m ruff check .
+.\.venv\Scripts\python.exe -m ruff format --check .
+
+# Run dbt tests (inside dbt_project with PostgreSQL running)
+cd dbt_project
+..\.venv\Scripts\dbt.exe test --profiles-dir .
+```
+
+---
+
+## 9. AWS Architecture & Deployment Instructions
+
+Production AWS deployment templates live in [deploy/aws/cloudformation.yaml](deploy/aws/cloudformation.yaml), `deploy/aws/ecs/`, `docker/Dockerfile.prod.*`, and [docs/AWS_DEPLOYMENT.md](docs/AWS_DEPLOYMENT.md):
+- **Amazon ECR:** Separate images for `groundedquery-app`, `groundedquery-mlflow`, and `groundedquery-dbt`.
+- **Amazon ECS Fargate:** Separate services for Streamlit UI, Agent API, Model API, and MLflow, plus one-off tasks for ingestion/training/dbt.
+- **Amazon RDS PostgreSQL:** Encrypted, `PubliclyAccessible: false`, in isolated private subnets (accessible only from ECS tasks).
+- **Amazon S3:** Persistent, encrypted artifact storage for MLflow models and reference datasets.
+- **AWS Secrets Manager & IAM:** Least-privilege roles injecting `GROQ_API_KEY`, `AGENT_API_TOKEN`, and DB passwords at runtime.
+- **ALB & CloudWatch:** Public ALB routing to Streamlit UI, internal Cloud Map DNS (`*.groundedquery.local`) for backend APIs, CloudWatch log groups, and ALB 5xx alarm.
+
+See [docs/AWS_DEPLOYMENT.md](docs/AWS_DEPLOYMENT.md) for exact build, deploy, and teardown commands.
+
+---
+
+## 10. Expo Demonstration & Viva Material
+
+- **Demo sequence & example questions:** [docs/DEMO_SCRIPT.md](docs/DEMO_SCRIPT.md)
+- **Viva questions & answers:** [docs/VIVA.md](docs/VIVA.md)
+- **Governance & risk register:** [docs/GOVERNANCE.md](docs/GOVERNANCE.md), [docs/RISK_REGISTER.md](docs/RISK_REGISTER.md)
+
+---
+
+## 11. Known Limitations
+
+1. **Synthetic historical baseline:** Multi-year training data starts synthetic (`_source='synthetic'`); live `data.gov.in` snapshots accumulate forward once `DATA_GOV_API_KEY` is configured.
+2. **Advisory forecasts:** Forecasts are educational MLOps outputs and must not drive automated financial or procurement decisions.
+3. **LLM semantic ambiguity:** SQL validation guarantees read-only safety and table allowlisting, not 100% semantic perfection on ambiguous phrasing.
+4. **Windows orchestration:** Airflow DAGs (`airflow/dags/`) target Linux/Docker environments and are not started natively on Windows.

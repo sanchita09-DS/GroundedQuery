@@ -12,13 +12,17 @@ from typing import Any
 
 from sqlalchemy import create_engine, text
 
+from common.env import load_dotenv
+
+load_dotenv()
+
 
 @lru_cache(maxsize=1)
 def _ops_engine():
     url = os.getenv("OPS_READONLY_DATABASE_URL")
     if not url:
         return None
-    return create_engine(url, pool_pre_ping=True, pool_size=2, max_overflow=2, pool_recycle=1800)
+    return create_engine(url, pool_pre_ping=True, pool_size=2, max_overflow=1, pool_recycle=1800)
 
 
 def _read_rows(query: str) -> list[dict[str, Any]]:

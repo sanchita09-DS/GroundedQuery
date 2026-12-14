@@ -1,0 +1,20 @@
+FROM python:3.11-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    DBT_PROFILES_DIR=/app/dbt_project \
+    DBT_TARGET_PATH=/tmp/dbt_target \
+    DBT_LOG_PATH=/tmp/dbt_logs
+
+WORKDIR /app/dbt_project
+
+RUN groupadd --system dbtuser && useradd --system --gid dbtuser --create-home dbtuser
+
+COPY requirements-dbt.txt /tmp/requirements-dbt.txt
+RUN pip install --no-cache-dir -r /tmp/requirements-dbt.txt
+
+COPY dbt_project /app/dbt_project
+RUN mkdir -p /tmp/dbt_target /tmp/dbt_logs && chown -R dbtuser:dbtuser /app /tmp/dbt_target /tmp/dbt_logs
+
+USER dbtuser
+ENTRYPOINT ["dbt"]

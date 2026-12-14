@@ -1,0 +1,23 @@
+FROM python:3.11-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    HOME=/home/mlflowuser
+
+WORKDIR /mlflow
+
+RUN groupadd --system mlflowuser && useradd --system --gid mlflowuser --create-home mlflowuser
+
+RUN pip install --no-cache-dir \
+    mlflow==2.14.1 \
+    sqlalchemy==2.0.31 \
+    psycopg2-binary==2.9.9 \
+    boto3==1.35.90 \
+    "setuptools<81" \
+    opentelemetry-api==1.25.0 \
+    opentelemetry-sdk==1.25.0
+
+USER mlflowuser
+EXPOSE 5000
+
+CMD ["sh", "-c", "BACKEND_URI=\"${MLFLOW_BACKEND_STORE_URI:-postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@${POSTGRES_HOST}:${POSTGRES_PORT:-5432}/mlflow}\"; exec mlflow server --backend-store-uri \"${BACKEND_URI}\" --serve-artifacts --artifacts-destination \"${MLFLOW_ARTIFACTS_DESTINATION}\" --host 0.0.0.0 --port 5000"]

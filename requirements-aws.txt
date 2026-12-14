@@ -1,0 +1,2 @@
+# Extra packages needed only for AWS S3 artifact storage in production containers.
+boto3==1.35.90

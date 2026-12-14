@@ -5,6 +5,7 @@ Drift check -> branch -> (train -> quality gate/promote -> forecast -> reload)
 """
 
 import json
+import os
 import shlex
 from datetime import datetime
 
@@ -65,11 +66,13 @@ with DAG(
         task_id="batch_forecast",
         bash_command=f"cd {project} && {ml_python} -m ml.predict_batch",
     )
+    reload_url = shlex.quote(
+        f"{os.getenv('MODEL_API_URL', 'http://model_api:8001').rstrip('/')}/reload"
+    )
     reload_api = BashOperator(
         task_id="reload_serving_api",
         bash_command=(
-            "if curl --fail --silent --show-error -X POST "
-            "http://model_api:8001/reload; then "
+            f"if curl --fail --silent --show-error -X POST {reload_url}; then "
             "echo 'serving API reloaded'; "
             "else echo 'model_api unavailable; reload deferred'; fi"
         ),

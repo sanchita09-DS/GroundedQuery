@@ -4,9 +4,14 @@ from __future__ import annotations
 
 import os
 
+from common.env import load_dotenv
+
+load_dotenv()
+
 MODEL_NAME = os.getenv("MODEL_NAME", "mandi-price-forecaster")
 EXPERIMENT = "mandi-price-forecast"
 MLFLOW_TRACKING_URI = os.getenv("MLFLOW_TRACKING_URI", "http://localhost:5000")
+ML_N_JOBS = int(os.getenv("ML_N_JOBS", "1" if os.getenv("LOW_MEMORY_MODE", "0") == "1" else "-1"))
 
 NUM_FEATURES = [
     "price_t",
