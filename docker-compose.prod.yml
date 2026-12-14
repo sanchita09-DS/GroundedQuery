@@ -1,0 +1,234 @@
+# Production Docker Compose for single-EC2 deployment (t3.small, 2 GB RAM, Ubuntu 24.04).
+# Exposes ONLY Caddy (:80 / :443) publicly; postgres, mlflow, model_api, agent_api, and ui
+# stay on the internal Docker bridge network.
+name: groundedquery
+
+x-app: &app
+  build:
+    context: .
+    dockerfile: docker/Dockerfile.prod.app
+  image: groundedquery-app:prod
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+
+services:
+  postgres:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-gq}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-grounded}
+      AGENT_RO_PASSWORD: ${AGENT_RO_PASSWORD:?Set AGENT_RO_PASSWORD in .env}
+      OPS_RO_PASSWORD: ${OPS_RO_PASSWORD:?Set OPS_RO_PASSWORD in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./docker/postgres-init:/docker-entrypoint-initdb.d:ro
+      - ./scripts:/scripts:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-gq} -d ${POSTGRES_DB:-grounded}"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  mlflow:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.prod.mlflow
+    image: groundedquery-mlflow:prod
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: ${POSTGRES_USER:-gq}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      MLFLOW_ARTIFACTS_DESTINATION: /home/mlflowuser/mlartifacts
+      MLFLOW_ENABLE_ARTIFACTS_PROGRESS_BAR: "false"
+    volumes:
+      - mlartifacts:/home/mlflowuser/mlartifacts
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 15
+      start_period: 25s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  model_api:
+    <<: *app
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mlflow:
+        condition: service_healthy
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:-grounded}
+      POSTGRES_USER: ${POSTGRES_USER:-gq}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      MODEL_NAME: ${MODEL_NAME:-mandi-price-forecaster}
+      LOW_MEMORY_MODE: ${LOW_MEMORY_MODE:-1}
+      ML_N_JOBS: ${ML_N_JOBS:-1}
+      DB_POOL_SIZE: ${DB_POOL_SIZE:-2}
+      DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-2}
+    command: ["uvicorn", "serving.app:app", "--host", "0.0.0.0", "--port", "8001", "--workers", "1"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=3)"]
+      interval: 20s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  agent_api:
+    <<: *app
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:-grounded}
+      AGENT_RO_PASSWORD: ${AGENT_RO_PASSWORD:?Set AGENT_RO_PASSWORD in .env}
+      OPS_READONLY_DATABASE_URL: postgresql+psycopg2://ops_ro:${OPS_RO_PASSWORD:?Set OPS_RO_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-grounded}
+      LLM_PROVIDER: groq
+      GROQ_API_KEY: ${GROQ_API_KEY:?Set GROQ_API_KEY in .env}
+      GROQ_MODEL: ${GROQ_MODEL:-llama-3.3-70b-versatile}
+      GROQ_TIMEOUT_SECONDS: ${GROQ_TIMEOUT_SECONDS:-30}
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      AGENT_API_TOKEN: ${AGENT_API_TOKEN:?Set AGENT_API_TOKEN in .env}
+      LOW_MEMORY_MODE: ${LOW_MEMORY_MODE:-1}
+      DB_POOL_SIZE: ${DB_POOL_SIZE:-2}
+      DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-2}
+    command: ["uvicorn", "agent.app:app", "--host", "0.0.0.0", "--port", "8002", "--workers", "1"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/health', timeout=3)"]
+      interval: 20s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+  ui:
+    <<: *app
+    depends_on:
+      agent_api:
+        condition: service_healthy
+      model_api:
+        condition: service_healthy
+    environment:
+      AGENT_API_URL: http://agent_api:8002
+      MODEL_API_URL: http://model_api:8001
+      AGENT_API_TOKEN: ${AGENT_API_TOKEN:?Set AGENT_API_TOKEN in .env}
+    command:
+      [
+        "streamlit",
+        "run",
+        "ui/streamlit_app.py",
+        "--server.port",
+        "8501",
+        "--server.address",
+        "0.0.0.0",
+        "--server.headless",
+        "true",
+        "--browser.gatherUsageStats",
+        "false",
+      ]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=3)"]
+      interval: 20s
+      timeout: 5s
+      retries: 10
+      start_period: 25s
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      ui:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      PUBLIC_SITE: ${PUBLIC_SITE:-:80}
+    volumes:
+      - ./deploy/ec2/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # One-off batch/ML runner (usage: docker compose -f docker-compose.prod.yml --profile tools run --rm tools ...)
+  tools:
+    <<: *app
+    restart: "no"
+    profiles: ["tools"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:-grounded}
+      POSTGRES_USER: ${POSTGRES_USER:-gq}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      MODEL_NAME: ${MODEL_NAME:-mandi-price-forecaster}
+      DATA_GOV_API_KEY: ${DATA_GOV_API_KEY:-}
+      MANDI_RESOURCE_ID: ${MANDI_RESOURCE_ID:-9ef84268-d588-465a-a308-a864a43d0070}
+      LOW_MEMORY_MODE: ${LOW_MEMORY_MODE:-1}
+      ML_N_JOBS: ${ML_N_JOBS:-1}
+      DB_POOL_SIZE: ${DB_POOL_SIZE:-2}
+      DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-2}
+      MLFLOW_ENABLE_ARTIFACTS_PROGRESS_BAR: "false"
+
+  dbt:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.prod.dbt
+    image: groundedquery-dbt:prod
+    restart: "no"
+    profiles: ["tools"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:-grounded}
+      POSTGRES_USER: ${POSTGRES_USER:-gq}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      DBT_PROFILES_DIR: /app/dbt_project
+      DBT_TARGET_PATH: /tmp/dbt_target
+      DBT_LOG_PATH: /tmp/dbt_logs
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  pgdata:
+  mlartifacts:
+  caddy_data:
+  caddy_config:

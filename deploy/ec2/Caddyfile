@@ -1,0 +1,17 @@
+# Reverse proxy for GroundedQuery Streamlit UI.
+# Default PUBLIC_SITE=:80 serves plain HTTP on the EC2 public IP.
+# Set PUBLIC_SITE=your-domain.example.com (or <EC2_IP>.nip.io) in .env for automatic HTTPS.
+{$PUBLIC_SITE::80} {
+	encode gzip
+
+	header {
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "SAMEORIGIN"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+
+	reverse_proxy ui:8501 {
+		flush_interval -1
+	}
+}

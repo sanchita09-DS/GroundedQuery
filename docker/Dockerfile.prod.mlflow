@@ -17,6 +17,8 @@ RUN pip install --no-cache-dir \
     opentelemetry-api==1.25.0 \
     opentelemetry-sdk==1.25.0
 
+RUN mkdir -p /home/mlflowuser/mlartifacts && chown -R mlflowuser:mlflowuser /home/mlflowuser/mlartifacts
+
 USER mlflowuser
 EXPOSE 5000
 
