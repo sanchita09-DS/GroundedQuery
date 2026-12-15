@@ -23,6 +23,7 @@ reports/*.csv
 !reports/.gitkeep
 .env.*
 !.env.example
+!deploy/ec2/.env.ec2.example
 *.pem
 *.key
 

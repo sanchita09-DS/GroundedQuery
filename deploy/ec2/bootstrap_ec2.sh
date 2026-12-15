@@ -59,7 +59,7 @@ if [[ ! -f .env ]]; then
 fi
 
 chmod 600 .env
-if grep -Eq '^GROQ_API_KEY=(REPLACE_WITH_REAL_GROQ_API_KEY|PASTE_YOUR_GROQ_API_KEY_HERE)?$' .env; then
+if ! grep -Eq '^GROQ_API_KEY=[^[:space:]]+' .env || grep -Eq '^GROQ_API_KEY=(REPLACE_WITH_REAL_GROQ_API_KEY|PASTE_YOUR_GROQ_API_KEY_HERE)[[:space:]]*$' .env; then
   echo "ERROR: Set a valid GROQ_API_KEY in .env before running bootstrap." >&2
   exit 1
 fi
@@ -94,7 +94,7 @@ wait_healthy mlflow
 step "Running synthetic backfill (730 days)"
 $COMPOSE --profile tools run --rm tools python -m ingestion.synthetic_backfill --days 730
 
-if ! grep -Eq '^DATA_GOV_API_KEY=$' .env && grep -Eq '^DATA_GOV_API_KEY=.+' .env; then
+if ! grep -Eq '^DATA_GOV_API_KEY=($|PASTE_|REPLACE_)' .env && grep -Eq '^DATA_GOV_API_KEY=.+' .env; then
   step "Fetching sample live Agmarknet records"
   $COMPOSE --profile tools run --rm tools python -m ingestion.fetch_agmarknet --max 500 || \
     echo "Live Agmarknet fetch skipped/failed; continuing with synthetic data."

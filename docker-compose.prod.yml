@@ -58,6 +58,12 @@ services:
       MLFLOW_ENABLE_ARTIFACTS_PROGRESS_BAR: "false"
     volumes:
       - mlartifacts:/home/mlflowuser/mlartifacts
+    command:
+      [
+        "sh",
+        "-c",
+        "exec mlflow server --backend-store-uri postgresql+psycopg2://$${POSTGRES_USER}:$${POSTGRES_PASSWORD}@postgres:5432/mlflow --serve-artifacts --artifacts-destination /home/mlflowuser/mlartifacts --workers ${MLFLOW_WORKERS:-1} --host 0.0.0.0 --port 5000",
+      ]
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/health', timeout=3)"]
       interval: 15s
@@ -112,6 +118,7 @@ services:
       GROQ_API_KEY: ${GROQ_API_KEY:?Set GROQ_API_KEY in .env}
       GROQ_MODEL: ${GROQ_MODEL:-llama-3.3-70b-versatile}
       GROQ_TIMEOUT_SECONDS: ${GROQ_TIMEOUT_SECONDS:-30}
+      GROQ_MAX_RETRIES: ${GROQ_MAX_RETRIES:-3}
       MLFLOW_TRACKING_URI: http://mlflow:5000
       AGENT_API_TOKEN: ${AGENT_API_TOKEN:?Set AGENT_API_TOKEN in .env}
       LOW_MEMORY_MODE: ${LOW_MEMORY_MODE:-1}
